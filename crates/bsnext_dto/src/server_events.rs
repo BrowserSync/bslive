@@ -62,6 +62,16 @@ impl ChildResult {
             ChildResult::Stopped(_) => None,
         }
     }
+    pub fn identity(&self) -> ServerIdentity {
+        let id: &ServerIdentity = match &self {
+            ChildResult::Created(created) => &created.server_handler.identity,
+            ChildResult::CreateErr(err) => &err.identity,
+            ChildResult::Patched(patched) => &patched.server_handler.identity,
+            ChildResult::PatchErr(err) => &err.identity,
+            ChildResult::Stopped(server_identity) => server_identity,
+        };
+        id.to_owned()
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, thiserror::Error)]

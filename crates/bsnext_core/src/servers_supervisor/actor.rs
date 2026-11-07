@@ -5,7 +5,7 @@ use crate::server::actor::ServerActor;
 
 use bsnext_input::server_config::ServerIdentity;
 use bsnext_input::Input;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::SocketAddr;
 
@@ -19,6 +19,8 @@ use bsnext_dto::server_events::{
     ChildCreated, ChildHandlerMinimal, ChildNotCreated, ChildNotPatched, ChildPatched, ChildResult,
 };
 use bsnext_dto::status_events::{ServerStatusReader, ServerStatusWriter, ServiceStatus};
+use bsnext_dto::status_events_dto::ResourceStatus;
+use bsnext_input::watchables::path_watchable::PathWatchable;
 use futures_util::future::join_all;
 use futures_util::FutureExt;
 use tokio::sync::oneshot::Sender;
@@ -30,8 +32,54 @@ pub struct ServersSupervisor {
     pub(crate) sender: tokio::sync::mpsc::Sender<AnyEvent>,
     pub(crate) state_reader: Recipient<ServerStatusReader>,
     pub(crate) state_writer: Recipient<ServerStatusWriter>,
+    resource_status: HashMap<ServerIdentity, ResourceStatus>,
+    pub local_state: LocalState,
     tx: Option<Sender<()>>,
     pub(crate) status: ServiceStatus,
+}
+
+#[derive(Debug, Default, Clone)]
+pub enum LocalResource {
+    #[default]
+    Pending,
+    Waiting {
+        reason: String,
+        attempts: usize,
+    },
+    Ready,
+    Failed {
+        reason: String,
+    },
+}
+
+impl From<&'_ LocalResource> for ResourceStatus {
+    fn from(value: &'_ LocalResource) -> Self {
+        match value {
+            LocalResource::Pending => ResourceStatus::Pending,
+            LocalResource::Waiting { reason, .. } => ResourceStatus::Waiting {
+                reason: reason.clone(),
+            },
+            LocalResource::Ready => ResourceStatus::Ready,
+            LocalResource::Failed { reason } => ResourceStatus::Failed {
+                reason: reason.clone(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct LocalState {
+    pub inner: HashMap<ServerIdentity, LocalResource>,
+}
+
+impl LocalState {
+    pub(crate) fn as_resource_status(&self) -> HashMap<ServerIdentity, ResourceStatus> {
+        let mut resource_status = HashMap::new();
+        for (path_watchable, local_resource) in &self.inner {
+            resource_status.insert(path_watchable.clone(), ResourceStatus::from(local_resource));
+        }
+        resource_status
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -61,11 +109,13 @@ impl ServersSupervisor {
     ) -> Self {
         Self {
             handlers: std::default::Default::default(),
+            resource_status: HashMap::default(),
             sender: ex_sender,
             tx: Some(tx),
             status: ServiceStatus::default(),
             state_reader,
             state_writer,
+            local_state: Default::default(),
         }
     }
 

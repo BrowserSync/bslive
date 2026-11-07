@@ -2,7 +2,7 @@ use crate::capabilities::Capabilities;
 use crate::fs_task_tracker::FsTaskTracker;
 use crate::input_fs::from_input_path;
 use crate::invoke_scope::{InvokeScope, Invoker};
-use crate::path_monitors::{ConfigureRecipient, MonitorAny, PathMonitors};
+use crate::path_monitors::{ConfigureRecipient, PathMonitors, ResolveMonitors};
 use crate::status_tracker::StatusTracker;
 use crate::tasks::task_spec::TaskSpec;
 use actix::ActorFutureExt;
@@ -335,7 +335,7 @@ impl actix::Handler<CommitInput> for BsSystem {
 
             tracing::info!("will ping servers");
             servers.do_send(ResolveServers::new());
-            monitors.do_send(MonitorAny::new());
+            monitors.do_send(ResolveMonitors::new());
 
             tracing::info!("did send accept");
 

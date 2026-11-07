@@ -9,6 +9,7 @@ use bsnext_dto::status_events::{
 };
 use bsnext_dto::status_events_dto::{ResourceStatus, TransitionDTO};
 use bsnext_input::input_src::InputSrc;
+use bsnext_input::server_config::ServerIdentity;
 use bsnext_input::watchables::path_watchable::PathWatchable;
 use bsnext_input::watchables::PathWatchables;
 use bsnext_input::Input;
@@ -24,6 +25,7 @@ pub struct StatusTracker {
     servers_status: ServiceStatus,
     monitor_status: ServiceStatus,
     monitor_resource_status: HashMap<PathWatchable, ResourceStatus>,
+    server_resource_status: HashMap<ServerIdentity, ResourceStatus>,
     sender: Sender<AnyEvent>,
 }
 
@@ -54,6 +56,7 @@ impl StatusTracker {
             servers_status: ServiceStatus::default(),
             monitor_status: ServiceStatus::default(),
             monitor_resource_status: Default::default(),
+            server_resource_status: Default::default(),
             input: Input::default(),
             input_src: vec![],
             cwd,
@@ -179,8 +182,10 @@ impl Handler<ServerStatusWriter> for StatusTracker {
         tracing::info!("status writer for servers");
         tracing::info!(next.status = ?msg.servers_status, " --> ");
         tracing::info!(prev.status = ?self.servers_status, " --> ");
-        // dbg!(&msg.server_status);
+
+        dbg!(&msg.server_resource_status);
         self.servers_status = msg.servers_status;
+        self.server_resource_status = msg.server_resource_status;
         Box::pin(async move {})
     }
 }

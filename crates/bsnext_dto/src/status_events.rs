@@ -16,6 +16,7 @@ pub struct ServerStatusReader;
 #[rtype(result = "()")]
 pub struct ServerStatusWriter {
     pub servers_status: ServiceStatus,
+    pub server_resource_status: HashMap<ServerIdentity, ResourceStatus>,
 }
 
 #[derive(Debug, actix::Message)]

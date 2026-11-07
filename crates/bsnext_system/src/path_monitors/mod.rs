@@ -13,7 +13,7 @@ use bsnext_path_monitor::path_monitor::{ConnectedWatchers, PathMonitor, StopPath
 use bsnext_path_monitor::watch_paths_msg::WatchPaths;
 use bsnext_path_monitor::PathMonitorChangeset;
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::{debug, debug_span, Instrument};
 
@@ -55,7 +55,7 @@ impl LocalState {
     pub(crate) fn as_resource_status(&self) -> HashMap<PathWatchable, ResourceStatus> {
         let mut resource_status = HashMap::new();
         for (path_watchable, local_resource) in &self.inner {
-            resource_status.insert(path_watchable.clone(), local_resource.into());
+            resource_status.insert(path_watchable.clone(), ResourceStatus::from(local_resource));
         }
         resource_status
     }
@@ -64,7 +64,7 @@ impl LocalState {
 #[derive(Debug)]
 pub struct PathMonitors {
     cwd: PathBuf,
-    path_monitors: HashMap<PathWatchable, Addr<PathMonitor>>,
+    path_monitor_addresses: HashMap<PathWatchable, Addr<PathMonitor>>,
     local_state: LocalState,
     state_reader: Recipient<MonitorStatusReader>,
     state_writer: Recipient<MonitorStatusWriter>,
@@ -81,7 +81,7 @@ impl PathMonitors {
     ) -> Self {
         Self {
             cwd,
-            path_monitors: Default::default(),
+            path_monitor_addresses: Default::default(),
             local_state: Default::default(),
             state_writer,
             state_reader,
@@ -130,12 +130,12 @@ impl RequestMonitor {
     pub(crate) fn new(
         inner: PathWatchables,
         recipient: Recipient<PathMonitorChangeset>,
-        cwd: PathBuf,
+        cwd: &Path,
     ) -> Self {
         Self {
             inner,
             recipient,
-            cwd,
+            cwd: cwd.to_owned(),
         }
     }
 }
@@ -155,7 +155,7 @@ impl actix::Handler<RequestMonitor> for PathMonitors {
     ) -> Self::Result {
         debug!("{}", file!());
 
-        let existing = self.path_monitors.keys().collect::<BTreeSet<_>>();
+        let existing = self.path_monitor_addresses.keys().collect::<BTreeSet<_>>();
         let incoming = inner.watchables.iter().collect::<BTreeSet<_>>();
 
         let in_both = incoming.intersection(&existing).collect::<Vec<_>>();
@@ -163,8 +163,8 @@ impl actix::Handler<RequestMonitor> for PathMonitors {
             .local_state
             .inner
             .iter()
-            .filter_map(|(k, v)| match v {
-                LocalResource::Failed { .. } => Some(k.clone()),
+            .filter_map(|(path_watchable, local_resource)| match local_resource {
+                LocalResource::Failed { .. } => Some(path_watchable.clone()),
                 _ => None,
             })
             .collect::<BTreeSet<_>>();
@@ -180,7 +180,7 @@ impl actix::Handler<RequestMonitor> for PathMonitors {
         debug!("{} monitors to skip", to_skip.len());
 
         for any_watchable in to_remove {
-            if let Some(path_monitor_addr) = self.path_monitors.get(any_watchable) {
+            if let Some(path_monitor_addr) = self.path_monitor_addresses.get(any_watchable) {
                 path_monitor_addr.do_send(StopPathMonitor);
                 ctx.notify(DropMonitor((*any_watchable).clone()))
             }
@@ -228,9 +228,6 @@ impl actix::Handler<RequestMonitor> for PathMonitors {
             );
 
             let path_monitor_addr = path_monitor.start();
-            if let Some(matching_state) = self.local_state.inner.get(path_watchable) {
-                tracing::debug!(?matching_state)
-            }
             ctx.notify(InsertMonitor(
                 (**path_watchable).clone(),
                 path_monitor_addr,
@@ -247,8 +244,11 @@ impl actix::Handler<DropMonitor> for PathMonitors {
 
     fn handle(&mut self, msg: DropMonitor, _ctx: &mut Self::Context) -> Self::Result {
         tracing::trace!(watchable=?msg.0, "DropMonitor");
-        self.path_monitors.remove(&msg.0);
-        tracing::trace!("dropped, Monitor count {}", self.path_monitors.len());
+        self.path_monitor_addresses.remove(&msg.0);
+        tracing::trace!(
+            "dropped, Monitor count {}",
+            self.path_monitor_addresses.len()
+        );
     }
 }
 
@@ -263,8 +263,8 @@ impl actix::Handler<InsertMonitor> for PathMonitors {
         let span = debug_span!("InsertMonitor");
         let _guard = span.enter();
         debug!("{}", watchable);
-        self.path_monitors.insert(watchable, addr.clone());
-        debug!("+ Monitor count {}", self.path_monitors.len());
+        self.path_monitor_addresses.insert(watchable, addr.clone());
+        debug!("+ Monitor count {}", self.path_monitor_addresses.len());
         addr.do_send(WatchPaths { paths });
     }
 }
@@ -283,24 +283,24 @@ impl actix::Handler<InsertMonitor> for PathMonitors {
 /// allowing for flexible control over which files and directories are watched.
 #[derive(actix::Message)]
 #[rtype(result = "Result<(), anyhow::Error>")]
-pub struct MonitorAny;
+pub struct ResolveMonitors;
 
-impl Default for MonitorAny {
+impl Default for ResolveMonitors {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl MonitorAny {
+impl ResolveMonitors {
     pub fn new() -> Self {
         Self
     }
 }
 
-impl actix::Handler<MonitorAny> for PathMonitors {
+impl actix::Handler<ResolveMonitors> for PathMonitors {
     type Result = ResponseActFuture<Self, Result<(), anyhow::Error>>;
 
-    fn handle(&mut self, _msg: MonitorAny, ctx: &mut Self::Context) -> Self::Result {
+    fn handle(&mut self, _msg: ResolveMonitors, ctx: &mut Self::Context) -> Self::Result {
         let _cwd = self.cwd.clone();
         let monitors_addr = ctx.address();
         let state_reader = self.state_reader.clone();
@@ -310,37 +310,30 @@ impl actix::Handler<MonitorAny> for PathMonitors {
             todo!("How can this happen?");
         };
         let future = async move {
-            let Ok(..) = monitors_addr.send(TryEvict).await else {
-                unreachable!("can it fail?")
-            };
-            let Ok((sys_service_status, input, input_srcs)) =
-                state_reader.send(MonitorStatusReader).await
-            else {
-                unreachable!("can it fail?")
-            };
-
-            tracing::info!(?sys_service_status, "incoming");
-            tracing::info!(?local_status);
+            let _ = monitors_addr.send(TryEvict).await?;
+            let res = state_reader.send(MonitorStatusReader).await?;
+            let (sys_service_status, input, input_srcs) = res;
 
             if let (ServiceStatus::Ready { .. }, ServiceStatus::Ready { .. }) =
                 (sys_service_status, local_status)
             {
+                tracing::info!("doing nothing, sys + local state match");
+                tracing::info!(?sys_service_status);
+                tracing::info!(?local_status);
                 return Ok(None);
             }
+
             let expected_id = match sys_service_status {
                 ServiceStatus::Idle => todo!("how can we get here?"),
                 ServiceStatus::Reconciling { desired, .. } => desired,
                 ServiceStatus::Ready { observed, .. } => observed,
             };
 
-            Ok::<_, anyhow::Error>(Some((expected_id, input, input_srcs)))
+            Ok(Some((expected_id, input, input_srcs)))
         };
 
-        Box::pin(future.into_actor(self).map(|res, actor, ctx| {
-            let Ok(res) = res else {
-                tracing::error!("how did it get here? {:?}", res.unwrap_err());
-                return Ok(());
-            };
+        Box::pin(future.into_actor(self).map(|res: anyhow::Result<_>, actor, ctx| {
+            let res = res?;
             match res {
                 None => {
                     tracing::debug!("--- we decided there's nothing to do because local and remote states match")
@@ -375,9 +368,7 @@ impl actix::Handler<TryReconcile> for PathMonitors {
         let Some(recipient) = self.recipient.clone() else {
             todo!("How can this happen?");
         };
-        let monitors_addr = ctx.address();
-        let cwd = self.cwd.clone();
-        let watchables = PathWatchables::new(&input, &input_src, cwd.as_ref());
+        let watchables = PathWatchables::new(&input, &input_src, self.cwd.as_ref());
         for watchable in &watchables.watchables {
             self.local_state.inner.entry(watchable.clone()).or_default();
         }
@@ -385,23 +376,12 @@ impl actix::Handler<TryReconcile> for PathMonitors {
             monitor_status: self.status,
             monitor_resource_status: self.local_state.as_resource_status(),
         });
-        let states = self.local_state.inner.clone();
-        Box::pin(
-            async move {
-                let span = tracing::debug_span!("try reconcile");
-                let _enter = span.enter();
-                tracing::debug!(?states);
-                let request = RequestMonitor::new(watchables, recipient, cwd);
-                monitors_addr.send(request).await?;
-                Ok::<_, anyhow::Error>(())
-            }
-            .in_current_span()
-            .into_actor(self)
-            .map(|_result, _actor, ctx| {
-                ctx.notify(TryRead);
-                Ok(())
-            }),
-        )
+        let request = RequestMonitor::new(watchables, recipient, &self.cwd);
+        let f = ctx.address().send(request);
+        Box::pin(f.into_actor(self).map(|_result, _actor, ctx| {
+            ctx.notify(TryRead);
+            Ok(())
+        }))
     }
 }
 
@@ -414,14 +394,14 @@ impl actix::Handler<TryRead> for PathMonitors {
 
     fn handle(&mut self, _msg: TryRead, _ctx: &mut Self::Context) -> Self::Result {
         let jobs = self
-            .path_monitors
+            .path_monitor_addresses
             .clone()
             .iter()
-            .map(|(path_watchable, v)| {
+            .map(|(path_watchable, address)| {
                 (
                     path_watchable.clone(),
                     (
-                        v.clone(),
+                        address.clone(),
                         self.local_state
                             .inner
                             .get(path_watchable)
@@ -455,8 +435,8 @@ impl actix::Handler<TryRead> for PathMonitors {
             let mut local_states: HashMap<PathWatchable, LocalResource> = HashMap::new();
             for (path_watchable, (addr, local_resource)) in jobs {
                 let hash = path_watchable.as_id();
-                let re = addr.send(ConnectedWatchers).await?;
-                let is_good = re.observed_len == re.desired_len;
+                let connected_result = addr.send(ConnectedWatchers).await?;
+                let is_good = connected_result.observed_len == connected_result.desired_len;
                 if is_good {
                     hashes.push(hash);
                     local_states.insert(path_watchable, LocalResource::Ready);
@@ -561,14 +541,13 @@ impl actix::Handler<TryRead> for PathMonitors {
                         desired: observed_local,
                         observed: observed_prev,
                     };
-                    // match act.status {}
                 }
             }
             state_writer.do_send(MonitorStatusWriter {
                 monitor_status: act.status,
                 monitor_resource_status: act.local_state.as_resource_status(),
             });
-            ctx.notify_later(MonitorAny, Duration::from_secs(1));
+            ctx.notify_later(ResolveMonitors, Duration::from_secs(1));
             Ok(())
         }))
     }
@@ -582,7 +561,7 @@ impl actix::Handler<TryEvict> for PathMonitors {
     type Result = ResponseActFuture<Self, Result<(), anyhow::Error>>;
 
     fn handle(&mut self, _msg: TryEvict, _ctx: &mut Self::Context) -> Self::Result {
-        let addrs = self.path_monitors.clone();
+        let addrs = self.path_monitor_addresses.clone();
         let addr_len = addrs.len();
 
         let future = async move {
@@ -612,7 +591,7 @@ impl actix::Handler<TryEvict> for PathMonitors {
                     removals.len()
                 );
                 for path_watchable in removals {
-                    act.path_monitors.remove(&path_watchable);
+                    act.path_monitor_addresses.remove(&path_watchable);
                 }
             }
             Ok(())
