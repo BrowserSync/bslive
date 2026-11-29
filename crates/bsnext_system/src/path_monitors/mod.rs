@@ -1,5 +1,7 @@
 use actix::{Actor, Addr, AsyncContext, Recipient, ResponseActFuture, ResponseFuture, WrapFuture};
 use actix::{ActorFutureExt, Running};
+use bsnext_core::servers_supervisor::actor::ServersSupervisor;
+use bsnext_core::servers_supervisor::resolve_servers::ResolveServers;
 use bsnext_dto::status_events::{
     list_hash, MonitorStatusReader, MonitorStatusWriter, ServiceStatus, StateValue,
 };
@@ -15,7 +17,7 @@ use bsnext_path_monitor::PathMonitorChangeset;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tracing::{debug, debug_span, Instrument};
+use tracing::{debug, debug_span};
 
 #[derive(Debug, Default, Clone)]
 enum LocalResource {
@@ -53,11 +55,17 @@ struct LocalState {
 
 impl LocalState {
     pub(crate) fn as_resource_status(&self) -> HashMap<PathWatchable, ResourceStatus> {
+        todo!("ResourceStatus must support a 'backoff' variant to determine when easy sub resource is safe to try again");
         let mut resource_status = HashMap::new();
         for (path_watchable, local_resource) in &self.inner {
             resource_status.insert(path_watchable.clone(), ResourceStatus::from(local_resource));
         }
         resource_status
+    }
+    pub(crate) fn should_reconcile(&self) -> bool {
+        self.inner
+            .iter()
+            .any(|(k, v)| matches!(v, LocalResource::Pending | LocalResource::Waiting { .. }))
     }
 }
 
@@ -71,6 +79,7 @@ pub struct PathMonitors {
     status: ServiceStatus,
     status_hashes: Vec<u64>,
     recipient: Option<Recipient<PathMonitorChangeset>>,
+    reconcile_count: usize,
 }
 
 impl PathMonitors {
@@ -88,6 +97,7 @@ impl PathMonitors {
             status_hashes: vec![],
             status: ServiceStatus::default(),
             recipient: None,
+            reconcile_count: 0,
         }
     }
 }
@@ -327,6 +337,7 @@ impl actix::Handler<ResolveMonitors> for PathMonitors {
                 ServiceStatus::Idle => todo!("how can we get here?"),
                 ServiceStatus::Reconciling { desired, .. } => desired,
                 ServiceStatus::Ready { observed, .. } => observed,
+                ServiceStatus::Degraded { desired } => desired,
             };
 
             Ok(Some((expected_id, input, input_srcs)))
@@ -496,37 +507,8 @@ impl actix::Handler<TryRead> for PathMonitors {
                     act.local_state = LocalState {
                         inner: local_states,
                     };
-                    match act.status {
-                        ServiceStatus::Idle => {
-                            todo!("how?")
-                        }
-                        ServiceStatus::Reconciling { desired, .. } if desired == observed_local => {
-                            tracing::debug!("will set ready, desired matched local");
-                            act.status = ServiceStatus::Ready {
-                                observed: observed_local,
-                            };
-                        }
-                        ServiceStatus::Reconciling {
-                            desired: _,
-                            observed: observed_prev,
-                        } => {
-                            tracing::debug!("still reconciling, but now it's a new thing");
-                            act.status = ServiceStatus::Reconciling {
-                                desired: observed_local,
-                                observed: observed_prev,
-                            };
-                        }
-                        ServiceStatus::Ready { observed } if observed == observed_local => {
-                            tracing::debug!("nothing to do!");
-                        }
-                        ServiceStatus::Ready { observed } => {
-                            tracing::debug!("downgrading to reconciling");
-                            act.status = ServiceStatus::Reconciling {
-                                desired: observed_local,
-                                observed: Some(observed),
-                            };
-                        }
-                    }
+                    let should_reconcile = act.local_state.should_reconcile();
+                    act.status.set_next(&observed_local, should_reconcile);
                 }
                 LocalResult::NotReady {
                     observed_status: observed_local,
@@ -547,9 +529,40 @@ impl actix::Handler<TryRead> for PathMonitors {
                 monitor_status: act.status,
                 monitor_resource_status: act.local_state.as_resource_status(),
             });
-            ctx.notify_later(ResolveMonitors, Duration::from_secs(1));
+
+            todo!("must choose how/when to reconcile again, based on child resource status");
+            // match reconcile_after(&act.status) {
+            //     NextReconcile::None => {}
+            //     NextReconcile::Duration { duration } => {
+            //         ctx.notify_later(
+            //             ReconcileLater {
+            //                 prev: act.reconcile_count,
+            //             },
+            //             duration,
+            //         );
+            //     }
+            // }
+
             Ok(())
         }))
+    }
+}
+
+#[derive(Debug, Hash, Clone, Copy, actix::Message)]
+#[rtype(result = "()")]
+struct ReconcileLater {
+    prev: usize,
+}
+
+impl actix::Handler<ReconcileLater> for PathMonitors {
+    type Result = ();
+
+    fn handle(&mut self, msg: ReconcileLater, ctx: &mut Self::Context) -> Self::Result {
+        if msg.prev != self.reconcile_count {
+            tracing::debug!(?msg.prev, ?self.reconcile_count, "bail");
+            return ();
+        }
+        ctx.notify(ResolveMonitors::new())
     }
 }
 

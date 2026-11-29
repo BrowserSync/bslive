@@ -7,6 +7,7 @@ use bsnext_input::watchables::PathWatchables;
 use bsnext_input::Input;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::Duration;
 
 #[derive(Debug, actix::Message)]
 #[rtype(result = "(ServiceStatus, Input)")]
@@ -80,6 +81,9 @@ pub enum ServiceStatus {
         desired: StateValue,
         observed: Option<StateValue>,
     },
+    Degraded {
+        desired: StateValue,
+    },
     Ready {
         observed: StateValue,
     },
@@ -91,7 +95,84 @@ impl ServiceStatus {
             ServiceStatus::Idle => None,
             ServiceStatus::Reconciling { observed, .. } => *observed,
             ServiceStatus::Ready { observed, .. } => Some(*observed),
+            ServiceStatus::Degraded { .. } => None,
         }
+    }
+    pub fn is(&self, next_status: &StateValue) -> bool {
+        match self {
+            ServiceStatus::Idle => false,
+            ServiceStatus::Degraded { .. } => false,
+            ServiceStatus::Reconciling { observed: None, .. } => false,
+            ServiceStatus::Reconciling {
+                observed: Some(observed),
+                ..
+            } => observed == next_status,
+            ServiceStatus::Ready { observed, .. } => observed == next_status,
+        }
+    }
+    pub fn set_next(&mut self, observed_local: &StateValue, should_reconcile: bool) {
+        let next = match self {
+            ServiceStatus::Idle => self.clone(),
+            ServiceStatus::Reconciling { desired, .. } if desired == observed_local => {
+                tracing::debug!("will set ready, desired matched local");
+                ServiceStatus::Ready {
+                    observed: observed_local.to_owned(),
+                }
+            }
+            ServiceStatus::Reconciling {
+                desired,
+                observed: _,
+            } if should_reconcile => {
+                tracing::debug!("still reconciling, but now it's a new thing");
+                ServiceStatus::Reconciling {
+                    desired: desired.to_owned(),
+                    observed: Some(observed_local.to_owned()),
+                }
+            }
+            ServiceStatus::Reconciling { desired, observed } => {
+                tracing::debug!(?desired, ?observed, "marking as degraded");
+                ServiceStatus::Degraded {
+                    desired: desired.to_owned(),
+                }
+            }
+            ServiceStatus::Degraded { desired } => {
+                todo!("what to do when already degraded?")
+            }
+            ServiceStatus::Ready { observed } if observed == observed_local => {
+                tracing::debug!("nothing to do!");
+                todo!("not here");
+            }
+            ServiceStatus::Ready { observed } => {
+                tracing::debug!("downgrading to reconciling");
+                ServiceStatus::Reconciling {
+                    desired: observed_local.to_owned(),
+                    observed: Some(observed.to_owned()),
+                }
+            }
+        };
+        *self = next;
+    }
+}
+
+#[derive(Debug, Default, Clone, Hash, Copy)]
+pub enum NextReconcile {
+    #[default]
+    None,
+    Duration {
+        duration: Duration,
+    },
+}
+
+fn reconcile_after(service_status: &ServiceStatus) -> NextReconcile {
+    match service_status {
+        ServiceStatus::Reconciling { .. } => NextReconcile::Duration {
+            duration: Duration::from_secs(1),
+        },
+        ServiceStatus::Degraded { .. } => NextReconcile::Duration {
+            duration: Duration::from_secs(10),
+        },
+        ServiceStatus::Idle => NextReconcile::None,
+        ServiceStatus::Ready { .. } => NextReconcile::None,
     }
 }
 

@@ -58,11 +58,11 @@ impl actix::Handler<Listen> for ServerActor {
                 } => bind_address.parse(),
                 ServerIdentity::Address { ref bind_address } => bind_address.parse(),
                 ServerIdentity::Named { .. } => {
-                    format!("127.0.0.1:{}", get_available_port().expect("port?")).parse()
+                    format!("0.0.0.0:{}", get_available_port().expect("port?")).parse()
                 }
                 ServerIdentity::Port { port } | ServerIdentity::PortNamed { port, .. } => {
                     let address = SocketAddr::new(
-                        std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)),
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::new(0, 0, 0, 0)),
                         port,
                     );
                     Ok(address)

@@ -1,21 +1,15 @@
 use crate::server::handler_client_config::ClientConfigChange;
 use crate::server::handler_routes_updated::RoutesUpdated;
 use crate::servers_supervisor::actor::{ChildHandler, LocalResource, ServersSupervisor};
-use crate::servers_supervisor::input_changed_handler::{InputChanged, InputChangedResponse};
+use crate::servers_supervisor::input_changed_handler::InputChanged;
 use actix::ActorFutureExt;
 use actix::{AsyncContext, ResponseActFuture, WrapFuture};
-use actix_rt::Arbiter;
-use bsnext_dto::any_event::AnyEvent;
-use bsnext_dto::external_events::ExternalEventsDTO;
-use bsnext_dto::server_events::{ChildResult, ServerError};
+use axum::middleware::Next;
+use bsnext_dto::server_events::ChildResult;
 use bsnext_dto::status_events::{
-    active_server_status_hash, list_hash, server_status_hash, MonitorStatusWriter,
-    ServerStatusReader, ServerStatusWriter, ServiceStatus, StateValue,
+    server_status_hash, ServerStatusReader, ServerStatusWriter, ServiceStatus, StateValue,
 };
-use bsnext_dto::ServerChangesetDTO;
-use bsnext_input::input_src::InputSrc;
-use bsnext_input::server_config::{ServerConfig, ServerIdentity};
-use bsnext_input::watchables::path_watchable::PathWatchable;
+use bsnext_input::server_config::ServerConfig;
 use bsnext_input::Input;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -42,10 +36,10 @@ impl actix::Handler<ResolveServers> for ServersSupervisor {
 
     #[tracing::instrument(skip_all, name = "Handler->ResolveServers->ServersSupervisor")]
     fn handle(&mut self, _msg: ResolveServers, ctx: &mut Self::Context) -> Self::Result {
-        let addr = ctx.address();
-        let sender = self.sender.clone();
+        let _addr = ctx.address();
+        let _sender = self.sender.clone();
         let local_status = self.status;
-        let state_writer = self.state_writer.clone();
+        let _state_writer = self.state_writer.clone();
         let state_reader = self.state_reader.clone();
 
         let f = async move {
@@ -65,6 +59,7 @@ impl actix::Handler<ResolveServers> for ServersSupervisor {
                 ServiceStatus::Idle => todo!("how can we get here?"),
                 ServiceStatus::Reconciling { desired, .. } => desired,
                 ServiceStatus::Ready { observed } => observed,
+                ServiceStatus::Degraded { desired } => desired,
             };
 
             Ok(Some((expected_id, input)))
@@ -80,6 +75,7 @@ impl actix::Handler<ResolveServers> for ServersSupervisor {
                                 desired,
                                 observed: actor.status.observed(),
                             };
+                            actor.reconcile_count += 1;
                             ctx.notify(TryReconcile { input });
                         }
                         None => {
@@ -224,21 +220,21 @@ impl actix::Handler<TryReconcile> for ServersSupervisor {
             .map(|s| (s.identity.clone(), s.clone()))
             .collect::<HashMap<_, _>>();
         for server_config in &msg.input.servers {
-            self.local_state
+            self.local_resources
                 .inner
                 .entry(server_config.identity.clone())
                 .or_default();
         }
         let evt = ServerStatusWriter {
             servers_status: self.status,
-            server_resource_status: self.local_state.as_resource_status(),
+            server_resource_status: self.local_resources.as_resource_status(),
         };
         state_writer.do_send(evt);
         let f = ctx.address().send(InputChanged { input: msg.input });
         Box::pin(f.into_actor(self).map(move |res, act, ctx| {
             let res = res?;
-            for (maybe_addr, x) in &res.changes {
-                match &x {
+            for (maybe_addr, child_result) in &res.changes {
+                match &child_result {
                     ChildResult::Stopped(id) => {
                         act.handlers.remove(id);
                     }
@@ -289,9 +285,9 @@ impl actix::Handler<TryReconcile> for ServersSupervisor {
             }
 
             // for (identity, handler) in &act.handlers {}
-            for (server_id) in ids {
+            for server_id in ids {
                 let maybe_handler = act.handlers.get(&server_id);
-                let prev_local = act.local_state.inner.get(&server_id).expect("how?");
+                let prev_local = act.local_resources.inner.get(&server_id).expect("how?");
                 let next: LocalResource = match (maybe_handler, prev_local) {
                     (Some(..), ..) => LocalResource::Ready,
                     (None, LocalResource::Pending) => LocalResource::Waiting {
@@ -315,7 +311,7 @@ impl actix::Handler<TryReconcile> for ServersSupervisor {
                         reason: reason.to_string(),
                     },
                 };
-                act.local_state.inner.insert(server_id, next);
+                act.local_resources.inner.insert(server_id, next);
             }
 
             let hashes = act
@@ -326,44 +322,48 @@ impl actix::Handler<TryReconcile> for ServersSupervisor {
 
             let list = server_status_hash(hashes.as_slice());
             let observed_local = StateValue::new(list);
-            match act.status {
-                ServiceStatus::Idle => {}
-                ServiceStatus::Reconciling { desired, .. } if desired == observed_local => {
-                    tracing::debug!("will set ready, desired matched local");
-                    act.status = ServiceStatus::Ready {
-                        observed: observed_local,
-                    };
-                }
-                ServiceStatus::Reconciling {
-                    desired,
-                    observed: _,
-                } => {
-                    tracing::debug!("still reconciling, but now it's a new thing");
-                    act.status = ServiceStatus::Reconciling {
-                        desired,
-                        observed: Some(observed_local),
-                    };
-                }
-                ServiceStatus::Ready { observed } if observed == observed_local => {
-                    tracing::debug!("nothing to do!");
-                }
-                ServiceStatus::Ready { observed } => {
-                    tracing::debug!("downgrading to reconciling");
-                    act.status = ServiceStatus::Reconciling {
-                        desired: observed_local,
-                        observed: Some(observed),
-                    };
-                }
-            }
+            let is_good = act.status.is(&observed_local);
+            let should_reconcile = act.local_resources.should_reconcile();
+
+            act.status.set_next(&observed_local, should_reconcile);
 
             state_writer.do_send(ServerStatusWriter {
                 servers_status: act.status,
-                server_resource_status: act.local_state.as_resource_status(),
+                server_resource_status: act.local_resources.as_resource_status(),
             });
 
-            ctx.notify_later(ResolveServers, Duration::from_secs(1));
+            todo!("must choose how/when to reconcile based on child resource status");
+            // match reconcile_after(&act.status) {
+            //     NextReconcile::None => {}
+            //     NextReconcile::Duration { duration } => {
+            //         ctx.notify_later(
+            //             ReconcileLater {
+            //                 prev: act.reconcile_count,
+            //             },
+            //             duration,
+            //         );
+            //     }
+            // }
 
             Ok(())
         }))
+    }
+}
+
+#[derive(Debug, Hash, Clone, Copy, actix::Message)]
+#[rtype(result = "()")]
+struct ReconcileLater {
+    prev: usize,
+}
+
+impl actix::Handler<ReconcileLater> for ServersSupervisor {
+    type Result = ();
+
+    fn handle(&mut self, msg: ReconcileLater, ctx: &mut Self::Context) -> Self::Result {
+        if msg.prev != self.reconcile_count {
+            tracing::debug!(?msg.prev, ?self.reconcile_count, "bail");
+            return ();
+        }
+        ctx.notify(ResolveServers)
     }
 }

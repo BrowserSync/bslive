@@ -66,23 +66,8 @@ impl StatusTracker {
     fn mark_servers(&mut self, input: &Input) {
         tracing::info!("will mark servers");
         let id = server_status_hash(&input.servers);
-        let desired = StateValue::new(id);
-        self.servers_status = match self.servers_status {
-            ServiceStatus::Idle => ServiceStatus::Reconciling {
-                observed: None,
-                desired,
-            },
-            ServiceStatus::Reconciling { observed, .. } => {
-                ServiceStatus::Reconciling { observed, desired }
-            }
-            ServiceStatus::Ready { observed } if observed != desired => {
-                ServiceStatus::Reconciling {
-                    observed: Some(observed),
-                    desired,
-                }
-            }
-            ServiceStatus::Ready { observed } => ServiceStatus::Ready { observed },
-        };
+        let next_desired = StateValue::new(id);
+        self.servers_status = next_from(self.servers_status, next_desired);
         tracing::info!(id = id, "hasher for servers")
     }
     fn mark_monitors(&mut self, input: &Input) {
@@ -90,31 +75,38 @@ impl StatusTracker {
         let path_watchables = PathWatchables::new(input, &self.input_src, &self.cwd);
         let id = monitor_status_hash(&path_watchables);
         let next_desired = StateValue::new(id);
-        self.monitor_status = match self.monitor_status {
-            ServiceStatus::Idle => ServiceStatus::Reconciling {
+        self.monitor_status = next_from(self.monitor_status, next_desired);
+    }
+}
+
+fn next_from(curr: ServiceStatus, next_desired: StateValue) -> ServiceStatus {
+    match curr {
+        ServiceStatus::Idle => ServiceStatus::Reconciling {
+            observed: None,
+            desired: next_desired,
+        },
+        ServiceStatus::Reconciling {
+            // here we drop the old desired state
+            desired: _,
+            observed,
+        } => ServiceStatus::Reconciling {
+            observed,
+            desired: next_desired,
+        },
+        ServiceStatus::Ready { observed } if observed != next_desired => {
+            ServiceStatus::Reconciling {
+                observed: Some(observed),
+                desired: next_desired,
+            }
+        }
+        ServiceStatus::Ready { observed } => ServiceStatus::Ready { observed },
+        ServiceStatus::Degraded { desired } if desired != next_desired => {
+            ServiceStatus::Reconciling {
                 observed: None,
                 desired: next_desired,
-            },
-            ServiceStatus::Reconciling {
-                // here we drop the old desired state
-                desired: _,
-                observed,
-            } => ServiceStatus::Reconciling {
-                observed,
-                desired: next_desired,
-            },
-            ServiceStatus::Ready { observed } if observed != next_desired => {
-                ServiceStatus::Reconciling {
-                    observed: Some(observed),
-                    desired: next_desired,
-                }
             }
-            ServiceStatus::Ready { observed } => ServiceStatus::Ready { observed },
-        };
-        tracing::info!(id = id, "hasher for servers");
-        // let id = server_status_hash(&input.servers);
-        // let desired = StateValue::new(id);
-        // todo!("how to compute monitors?")
+        }
+        ServiceStatus::Degraded { desired } => ServiceStatus::Degraded { desired },
     }
 }
 
@@ -147,6 +139,7 @@ impl Handler<MonitorStatusWriter> for StatusTracker {
     fn handle(&mut self, msg: MonitorStatusWriter, _ctx: &mut Self::Context) -> Self::Result {
         let span = tracing::info_span!("monitor status");
         let _g = span.enter();
+        tracing::info!("status writer for monitors");
         tracing::debug!(prev.status = ?self.monitor_status, " --> ");
         tracing::debug!(prev.resource_status = ?self.monitor_resource_status, " --> ");
         tracing::debug!(next.status = ?msg.monitor_status, " --> ");
@@ -179,11 +172,12 @@ impl Handler<ServerStatusWriter> for StatusTracker {
     type Result = ResponseFuture<()>;
 
     fn handle(&mut self, msg: ServerStatusWriter, _ctx: &mut Self::Context) -> Self::Result {
+        let span = tracing::info_span!("servers status");
+        let _g = span.enter();
         tracing::info!("status writer for servers");
-        tracing::info!(next.status = ?msg.servers_status, " --> ");
         tracing::info!(prev.status = ?self.servers_status, " --> ");
+        tracing::info!(next.status = ?msg.servers_status, " --> ");
 
-        dbg!(&msg.server_resource_status);
         self.servers_status = msg.servers_status;
         self.server_resource_status = msg.server_resource_status;
         Box::pin(async move {})

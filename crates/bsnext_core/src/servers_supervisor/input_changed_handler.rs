@@ -1,11 +1,22 @@
-use crate::servers_supervisor::actor::ServersSupervisor;
-use actix::{Addr, AsyncContext};
-use bsnext_input::Input;
-use std::future::Future;
-
+use crate::runtime_ctx::RuntimeCtx;
 use crate::server::actor::ServerActor;
-use bsnext_dto::server_events::ChildResult;
+use crate::server::handler_listen::Listen;
+use crate::server::handler_patch::Patch;
+use crate::server::handler_stop::Stop;
+use crate::servers_supervisor::actor::{LocalResource, ServersSupervisor};
+use actix::{Actor, Addr, AsyncContext};
+use bsnext_dto::server_events::{
+    ChildCreated, ChildHandlerMinimal, ChildNotCreated, ChildNotPatched, ChildPatched, ChildResult,
+    PatchError,
+};
+use bsnext_input::Input;
+use futures_util::future::join_all;
+use futures_util::FutureExt;
+use std::collections::{BTreeSet, HashSet};
+use std::future::Future;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::pin::Pin;
+use tracing::{span, Instrument, Level};
 
 #[derive(actix::Message)]
 #[rtype(result = "InputChangedResponse")]
@@ -28,6 +39,158 @@ impl actix::Handler<InputChanged> for ServersSupervisor {
     type Result = Pin<Box<dyn Future<Output = InputChangedResponse>>>;
 
     fn handle(&mut self, msg: InputChanged, ctx: &mut Self::Context) -> Self::Result {
-        self.input_changed(ctx.address(), msg.input)
+        let input = msg.input;
+        let self_addr = ctx.address();
+        let span = span!(Level::TRACE, "input_changed");
+        let _guard = span.enter();
+
+        let existing: HashSet<_> = self.handlers.values().map(|v| v.identity.clone()).collect();
+        let incoming: HashSet<_> = input.servers.iter().map(|s| s.identity.clone()).collect();
+
+        let startup = incoming.difference(&existing).collect::<HashSet<_>>();
+        let shutdown = existing.difference(&incoming).collect::<HashSet<_>>();
+        let patch = existing.intersection(&incoming).collect::<HashSet<_>>();
+
+        let to_skip = self
+            .local_resources
+            .inner
+            .iter()
+            .filter_map(|(server_identity, local_resource)| match local_resource {
+                LocalResource::Failed { .. } => Some(server_identity),
+                _ => None,
+            })
+            .collect::<HashSet<_>>();
+
+        let shutdown_jobs = shutdown
+            .into_iter()
+            .filter_map(|identity| self.handlers.get(identity).map(ToOwned::to_owned))
+            .collect::<Vec<_>>();
+
+        // skip servers marked as failed
+        let startup = startup.difference(&to_skip).collect::<HashSet<_>>();
+        let start_jobs = startup
+            .iter()
+            .filter_map(|s| {
+                input
+                    .servers
+                    .iter()
+                    .find(|x| x.identity == ***s)
+                    .map(ToOwned::to_owned)
+            })
+            .collect::<Vec<_>>();
+
+        let patch_jobs = patch
+            .iter()
+            .filter_map(|s| {
+                let child = self.handlers.get(s).map(ToOwned::to_owned);
+                let input = input
+                    .servers
+                    .iter()
+                    .find(|x| x.identity == **s)
+                    .map(ToOwned::to_owned);
+                match (child, input) {
+                    (Some(child), Some(config)) => Some((child, config)),
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>();
+
+        Box::pin(
+            async move {
+                let shutdown_futs = shutdown_jobs.iter().map(|x| x.actor_address.send(Stop));
+                let shutdown_results = join_all(shutdown_futs).await;
+                let shutdown_child_results =
+                    shutdown_results
+                        .iter()
+                        .zip(shutdown_jobs)
+                        .map(|(r, h)| match r {
+                            Ok(_) => (None, ChildResult::Stopped(h.identity.clone())),
+                            Err(er) => unreachable!("{}", er),
+                        });
+
+                tracing::debug!("starting {:?} servers", start_jobs.len());
+                let fts = start_jobs.into_iter().map(|server_config| {
+                    let server = ServerActor::new_from_config(server_config.clone());
+                    let actor_addr = server.start();
+                    let actor_addr_c = actor_addr.clone();
+                    let original_config = server_config.clone();
+                    actor_addr
+                        .send(Listen {
+                            // todo: tie this to the input somehow?
+                            runtime_ctx: RuntimeCtx::default(),
+                            parent: self_addr.clone().recipient(),
+                            evt_receiver: self_addr.clone().recipient(),
+                        })
+                        .map(|r| (r, original_config, actor_addr_c))
+                });
+                let results = join_all(fts).await;
+                let start_child_results = results.into_iter().map(|(r, c, addr)| match r {
+                    Ok(Ok(socket_addr)) => {
+                        let mut hasher = DefaultHasher::new();
+                        c.hash(&mut hasher);
+                        let content_hash = hasher.finish();
+                        let evt = ChildResult::Created(ChildCreated {
+                            server_handler: ChildHandlerMinimal {
+                                identity: c.identity,
+                                socket_addr,
+                                content_hash,
+                            },
+                        });
+                        (Some(addr), evt)
+                    }
+                    Ok(Err(err)) => {
+                        let evt = ChildResult::CreateErr(ChildNotCreated {
+                            server_error: err,
+                            identity: c.identity.clone(),
+                        });
+                        (None, evt)
+                    }
+                    Err(e) => unreachable!("{}", e),
+                });
+
+                let patch_futures = patch_jobs.into_iter().map(|(child, server_config)| {
+                    let mut hasher = DefaultHasher::new();
+                    server_config.hash(&mut hasher);
+                    let content_hash = hasher.finish();
+                    child
+                        .actor_address
+                        .send(Patch { server_config })
+                        .map(move |r| (r, child, content_hash))
+                });
+                let results = join_all(patch_futures).await;
+                let patch_child_results =
+                    results
+                        .into_iter()
+                        .map(|(r, child_handler, next_content_hash)| match r {
+                            Ok(Ok((route_change_set, client_config_change_set))) => {
+                                let evt = ChildResult::Patched(ChildPatched {
+                                    server_handler: child_handler.minimal(),
+                                    route_change_set,
+                                    client_config_change_set,
+                                    next_content_hash,
+                                });
+                                (Some(child_handler.actor_address), evt)
+                            }
+                            Ok(Err(err)) => {
+                                let evt = ChildResult::PatchErr(ChildNotPatched {
+                                    patch_error: PatchError::DidNotPatch {
+                                        reason: err.to_string(),
+                                    },
+                                    identity: child_handler.identity.clone(),
+                                });
+                                (None, evt)
+                            }
+                            Err(_) => unreachable!("mailbox error on patch"),
+                        });
+
+                let changes = shutdown_child_results
+                    .chain(start_child_results)
+                    .chain(patch_child_results)
+                    .collect::<Vec<_>>();
+
+                InputChangedResponse::from_changes(changes)
+            }
+            .instrument(span.clone()),
+        )
     }
 }
