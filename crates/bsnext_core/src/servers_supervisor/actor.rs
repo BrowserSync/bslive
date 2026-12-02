@@ -1,32 +1,112 @@
-use crate::server::handler_stop::Stop;
-use actix::{Actor, Addr, ResponseFuture, Running};
+use actix::{Actor, Addr, Recipient, Running};
 
 use crate::server::actor::ServerActor;
 
-use bsnext_input::server_config::ServerIdentity;
-use bsnext_input::Input;
-use std::collections::HashSet;
-use std::net::SocketAddr;
-
-use crate::runtime_ctx::RuntimeCtx;
-use crate::server::handler_listen::Listen;
-use crate::server::handler_patch::Patch;
-use crate::servers_supervisor::input_changed_handler::InputChangedResponse;
 use bsnext_dto::any_event::AnyEvent;
-use bsnext_dto::server_events::PatchError;
-use bsnext_dto::server_events::{
-    ChildCreated, ChildHandlerMinimal, ChildNotCreated, ChildNotPatched, ChildPatched, ChildResult,
-};
-use futures_util::future::join_all;
-use futures_util::FutureExt;
+use bsnext_dto::server_events::ChildHandlerMinimal;
+use bsnext_dto::status_events::{ServerStatusReader, ServerStatusWriter, ServiceStatus};
+use bsnext_dto::status_events_dto::ResourceStatus;
+use bsnext_input::server_config::ServerIdentity;
+use chrono::{DateTime, Utc};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::ops::Add;
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::oneshot::Sender;
-use tracing::{span, Instrument, Level};
+use tracing::{span, Level};
 
 #[derive(Debug)]
 pub struct ServersSupervisor {
     pub(crate) handlers: std::collections::HashMap<ServerIdentity, ChildHandler>,
-    pub(crate) ex_sender: tokio::sync::mpsc::Sender<AnyEvent>,
+    pub(crate) sender: tokio::sync::mpsc::Sender<AnyEvent>,
+    pub(crate) state_reader: Recipient<ServerStatusReader>,
+    pub(crate) state_writer: Recipient<ServerStatusWriter>,
+    pub local_resources: LocalResources,
+    pub reconcile_count: usize,
     tx: Option<Sender<()>>,
+    pub(crate) status: ServiceStatus,
+}
+
+#[derive(Debug, Default, Clone)]
+pub enum LocalResource {
+    #[default]
+    Pending,
+    Starting {
+        reason: String,
+        attempt: usize,
+    },
+    Backoff {
+        attempt: usize,
+        reason: String,
+        until: Instant,
+    },
+    Ready,
+    Failed {
+        reason: String,
+    },
+}
+
+impl LocalResource {
+    fn to_status(&self, now: Instant, now_wall: SystemTime) -> ResourceStatus {
+        match self {
+            LocalResource::Pending => ResourceStatus::Pending,
+            LocalResource::Starting { reason, .. } => ResourceStatus::Starting {
+                reason: reason.clone(),
+            },
+            LocalResource::Ready => ResourceStatus::Ready,
+            LocalResource::Failed { reason } => ResourceStatus::Failed {
+                reason: reason.clone(),
+            },
+            LocalResource::Backoff {
+                reason,
+                attempt,
+                until,
+            } => ResourceStatus::Backoff {
+                reason: reason.to_string(),
+                attempt: *attempt,
+                next_attempt_time: to_wall_clock(*until, now, now_wall),
+            },
+        }
+    }
+}
+
+#[test]
+fn hmm() {
+    let n = Instant::now() + Duration::from_secs(2);
+    println!("{n:?}");
+}
+
+fn to_wall_clock(target: Instant, now: Instant, wall_now: SystemTime) -> DateTime<Utc> {
+    match target.checked_duration_since(now) {
+        Some(duration_diff) => wall_now + duration_diff,
+        None => wall_now - now.duration_since(target),
+    }
+    .into()
+}
+
+#[derive(Debug, Default)]
+pub struct LocalResources {
+    pub inner: HashMap<ServerIdentity, LocalResource>,
+}
+
+impl LocalResources {
+    pub(crate) fn as_resource_status(&self) -> HashMap<ServerIdentity, ResourceStatus> {
+        let mut resource_status = HashMap::new();
+        let now = Instant::now();
+        let now_wall = SystemTime::now();
+        for (path_watchable, local_resource) in &self.inner {
+            resource_status.insert(
+                path_watchable.clone(),
+                local_resource.to_status(now, now_wall),
+            );
+        }
+        resource_status
+    }
+    pub(crate) fn should_reconcile(&self) -> bool {
+        self.inner
+            .iter()
+            .any(|(k, v)| matches!(v, LocalResource::Pending | LocalResource::Starting { .. }))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +114,7 @@ pub struct ChildHandler {
     pub actor_address: Addr<ServerActor>,
     pub identity: ServerIdentity,
     pub socket_addr: SocketAddr,
+    pub content_hash: u64,
 }
 
 impl ChildHandler {
@@ -41,152 +122,28 @@ impl ChildHandler {
         ChildHandlerMinimal {
             identity: self.identity.clone(),
             socket_addr: self.socket_addr,
+            content_hash: self.content_hash,
         }
     }
 }
 
 impl ServersSupervisor {
-    pub fn new(tx: Sender<()>, ex_sender: tokio::sync::mpsc::Sender<AnyEvent>) -> Self {
+    pub fn new(
+        tx: Sender<()>,
+        ex_sender: tokio::sync::mpsc::Sender<AnyEvent>,
+        state_reader: Recipient<ServerStatusReader>,
+        state_writer: Recipient<ServerStatusWriter>,
+    ) -> Self {
         Self {
             handlers: std::default::Default::default(),
-            ex_sender,
+            sender: ex_sender,
             tx: Some(tx),
+            status: ServiceStatus::default(),
+            state_reader,
+            state_writer,
+            local_resources: Default::default(),
+            reconcile_count: 0,
         }
-    }
-
-    pub(crate) fn input_changed(
-        &mut self,
-        self_addr: Addr<ServersSupervisor>,
-        input: Input,
-    ) -> ResponseFuture<InputChangedResponse> {
-        let span = span!(Level::TRACE, "input_changed");
-        let _guard = span.enter();
-
-        let existing: HashSet<_> = self.handlers.values().map(|v| v.identity.clone()).collect();
-        let incoming: HashSet<_> = input.servers.iter().map(|s| s.identity.clone()).collect();
-
-        let startup = incoming.difference(&existing).collect::<HashSet<_>>();
-        let shutdown = existing.difference(&incoming).collect::<HashSet<_>>();
-        let patch = existing.intersection(&incoming).collect::<HashSet<_>>();
-
-        let shutdown_jobs = shutdown
-            .into_iter()
-            .filter_map(|identity| self.handlers.get(identity).map(ToOwned::to_owned))
-            .collect::<Vec<_>>();
-
-        let start_jobs = startup
-            .iter()
-            .filter_map(|s| {
-                input
-                    .servers
-                    .iter()
-                    .find(|x| x.identity == **s)
-                    .map(ToOwned::to_owned)
-            })
-            .collect::<Vec<_>>();
-
-        let patch_jobs = patch
-            .iter()
-            .filter_map(|s| {
-                let child = self.handlers.get(s).map(ToOwned::to_owned);
-                let input = input
-                    .servers
-                    .iter()
-                    .find(|x| x.identity == **s)
-                    .map(ToOwned::to_owned);
-                match (child, input) {
-                    (Some(child), Some(config)) => Some((child, config)),
-                    _ => None,
-                }
-            })
-            .collect::<Vec<_>>();
-
-        Box::pin(
-            async move {
-                let shutdown_futs = shutdown_jobs.iter().map(|x| x.actor_address.send(Stop));
-                let shutdown_results = join_all(shutdown_futs).await;
-                let shutdown_child_results =
-                    shutdown_results
-                        .iter()
-                        .zip(shutdown_jobs)
-                        .map(|(r, h)| match r {
-                            Ok(_) => (None, ChildResult::Stopped(h.identity.clone())),
-                            Err(er) => unreachable!("{}", er),
-                        });
-
-                tracing::debug!("starting {:?} servers", start_jobs.len());
-                let fts = start_jobs.into_iter().map(|server_config| {
-                    let server = ServerActor::new_from_config(server_config.clone());
-                    let actor_addr = server.start();
-                    let actor_addr_c = actor_addr.clone();
-                    let c = server_config.clone();
-                    actor_addr
-                        .send(Listen {
-                            // todo: tie this to the input somehow?
-                            runtime_ctx: RuntimeCtx::default(),
-                            parent: self_addr.clone().recipient(),
-                            evt_receiver: self_addr.clone().recipient(),
-                        })
-                        .map(|r| (r, c, actor_addr_c))
-                });
-                let results = join_all(fts).await;
-                let start_child_results = results.into_iter().map(|(r, c, addr)| match r {
-                    Ok(Ok(socket_addr)) => {
-                        let evt = ChildResult::Created(ChildCreated {
-                            server_handler: ChildHandlerMinimal {
-                                identity: c.identity,
-                                socket_addr,
-                            },
-                        });
-                        (Some(addr), evt)
-                    }
-                    Ok(Err(err)) => {
-                        let evt = ChildResult::CreateErr(ChildNotCreated {
-                            server_error: err,
-                            identity: c.identity.clone(),
-                        });
-                        (None, evt)
-                    }
-                    Err(e) => unreachable!("{}", e),
-                });
-
-                let patch_futures = patch_jobs.into_iter().map(|(child, server_config)| {
-                    child
-                        .actor_address
-                        .send(Patch { server_config })
-                        .map(|r| (r, child))
-                });
-                let results = join_all(patch_futures).await;
-                let patch_child_results = results.into_iter().map(|(r, child_handler)| match r {
-                    Ok(Ok((route_change_set, client_config_change_set))) => {
-                        let evt = ChildResult::Patched(ChildPatched {
-                            server_handler: child_handler.minimal(),
-                            route_change_set,
-                            client_config_change_set,
-                        });
-                        (Some(child_handler.actor_address), evt)
-                    }
-                    Ok(Err(err)) => {
-                        let evt = ChildResult::PatchErr(ChildNotPatched {
-                            patch_error: PatchError::DidNotPatch {
-                                reason: err.to_string(),
-                            },
-                            identity: child_handler.identity.clone(),
-                        });
-                        (None, evt)
-                    }
-                    Err(_) => unreachable!("mailbox error on patch"),
-                });
-
-                let changes = shutdown_child_results
-                    .chain(start_child_results)
-                    .chain(patch_child_results)
-                    .collect::<Vec<_>>();
-
-                InputChangedResponse::from_changes(changes)
-            }
-            .instrument(span.clone()),
-        )
     }
 }
 
