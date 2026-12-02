@@ -37,7 +37,7 @@ impl From<&'_ LocalResource> for ResourceStatus {
     fn from(value: &'_ LocalResource) -> Self {
         match value {
             LocalResource::Pending => ResourceStatus::Pending,
-            LocalResource::Waiting { reason, .. } => ResourceStatus::Waiting {
+            LocalResource::Waiting { reason, .. } => ResourceStatus::Starting {
                 reason: reason.clone(),
             },
             LocalResource::Ready => ResourceStatus::Ready,

@@ -11,8 +11,9 @@ use bsnext_dto::status_events::{
 };
 use bsnext_input::server_config::ServerConfig;
 use bsnext_input::Input;
+use chrono::format::Fixed::Internal;
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::debug;
 
 #[derive(actix::Message)]
@@ -82,114 +83,6 @@ impl actix::Handler<ResolveServers> for ServersSupervisor {
                             tracing::debug!("--- we decided there's nothing to do because local and remote states match")
                         }
                     }
-
-                    // dbg!(&desired);
-                    // dbg!(&act.status);
-                    // dbg!(res);
-                    // match res {
-                    //     Err(e) => {
-                    //         tracing::info!(e = ?e, "got error?");
-                    //         return Ok(());
-                    //     }
-                    //     Ok(None) => {
-                    //         tracing::info!("got None, returning with nothing to do...?");
-                    //         return Ok(());
-                    //     }
-                    //     Ok(Some((desired, result_set))) => {
-                    //         tracing::info!("got result_set");
-                    //         debug!(
-                    //             "result_set from resolve servers {}",
-                    //             result_set.changes.len()
-                    //         );
-                    //
-                    //         for (maybe_addr, x) in &result_set.changes {
-                    //             match x {
-                    //                 ChildResult::Stopped(id) => {
-                    //                     act.handlers.remove(id);
-                    //                 }
-                    //                 ChildResult::Created(c) if maybe_addr.is_some() => {
-                    //                     let child_handler = ChildHandler {
-                    //                         actor_address: maybe_addr.clone().expect("guarded above"),
-                    //                         identity: c.server_handler.identity.clone(),
-                    //                         socket_addr: c.server_handler.socket_addr,
-                    //                         content_hash: c.server_handler.content_hash,
-                    //                     };
-                    //                     act.handlers
-                    //                         .insert(child_handler.identity.clone(), child_handler.clone());
-                    //                 }
-                    //                 ChildResult::Created(_c) => {
-                    //                     unreachable!("can't be created without")
-                    //                 }
-                    //                 ChildResult::Patched(p) if maybe_addr.is_some() => {
-                    //                     // todo: must mark new content_id...
-                    //                     tracing::info!(
-                    //                         content_hash = p.server_handler.content_hash,
-                    //                         next_content_hash = p.next_content_hash,
-                    //                         "next--"
-                    //                     );
-                    //                     if let Some(t) = act.handlers.get_mut(&p.server_handler.identity) {
-                    //                         t.content_hash = p.next_content_hash;
-                    //                     }
-                    //                     if let Some(child_actor) = maybe_addr {
-                    //                         child_actor.do_send(ClientConfigChange {
-                    //                             change_set: p.client_config_change_set.clone(),
-                    //                         });
-                    //                         child_actor.do_send(RoutesUpdated {
-                    //                             change_set: p.route_change_set.clone(),
-                    //                         })
-                    //                     } else {
-                    //                         tracing::error!("missing actor addr where it was needed")
-                    //                     }
-                    //                 }
-                    //                 ChildResult::Patched(p) => {
-                    //                     debug!("ChildResult::Patched {:?}", p);
-                    //                 }
-                    //                 ChildResult::PatchErr(e) => {
-                    //                     debug!("ChildResult::PatchErr {:?}", e);
-                    //                 }
-                    //                 ChildResult::CreateErr(e) => {
-                    //                     debug!("ChildResult::CreateErr {:?}", e);
-                    //                 }
-                    //             }
-                    //         }
-                    //
-                    //         let res: Vec<ChildResult> = result_set
-                    //             .changes
-                    //             .into_iter()
-                    //             .map(|(_, child_result)| child_result)
-                    //             .collect();
-                    //
-                    //         let resp = act.active_servers();
-                    //         let observed = StateValue::new(active_server_status_hash(&resp.servers));
-                    //         let len = resp.servers.len();
-                    //
-                    //         if observed == desired {
-                    //             act.status = ServiceStatus::Ready { observed };
-                    //         } else {
-                    //             // todo!("will set to reconciling... but is it?");
-                    //             act.status = ServiceStatus::Reconciling {
-                    //                 desired,
-                    //                 observed: Some(observed),
-                    //             };
-                    //         }
-                    //
-                    //         state_writer.do_send(ServerStatusWriter {
-                    //             servers_status: act.status,
-                    //             server_resource_status: HashMap::default(),
-                    //         });
-                    //
-                    //         ctx.notify_later(ResolveServers, Duration::from_millis(1000));
-                    //
-                    //         // Arbiter::current().spawn({
-                    //         //     let dto = ServerChangesetDTO::from_changes(&resp, &res);
-                    //         //     async move {
-                    //         //         let _ = sender
-                    //         //             .send(AnyEvent::External(ExternalEventsDTO::ServerChangeset(dto)))
-                    //         //             .await;
-                    //         //     }
-                    //         // });
-                    //     }
-                    // }
                     Ok(())
                 }),
         )
@@ -290,22 +183,27 @@ impl actix::Handler<TryReconcile> for ServersSupervisor {
                 let prev_local = act.local_resources.inner.get(&server_id).expect("how?");
                 let next: LocalResource = match (maybe_handler, prev_local) {
                     (Some(..), ..) => LocalResource::Ready,
-                    (None, LocalResource::Pending) => LocalResource::Waiting {
+                    (None, LocalResource::Pending) => LocalResource::Starting {
                         reason: "was pending...".to_string(),
-                        attempts: 1,
+                        attempt: 1,
                     },
-                    (None, LocalResource::Waiting { attempts, .. }) if *attempts == 5 => {
+                    (None, LocalResource::Starting { attempt, .. }) => LocalResource::Backoff {
+                        until: Instant::now() + Duration::from_secs(5),
+                        reason: "didn't start".to_string(),
+                        attempt: attempt + 1,
+                    },
+                    (None, LocalResource::Starting { attempt, .. }) if *attempt == 5 => {
                         LocalResource::Failed {
                             reason: "max attempts reached".to_string(),
                         }
                     }
-                    (None, LocalResource::Waiting { attempts, .. }) => LocalResource::Waiting {
-                        reason: "didn't start".to_string(),
-                        attempts: attempts + 1,
-                    },
-                    (None, LocalResource::Ready) => LocalResource::Waiting {
+                    (None, LocalResource::Backoff { attempt, .. }) => {
+                        // we need to discover next how to transition a local resource back from being in 'backoff' to starting... web
+                        todo!("how the f do we get here?");
+                    }
+                    (None, LocalResource::Ready) => LocalResource::Starting {
                         reason: "was ready, lost?".to_string(),
-                        attempts: 0,
+                        attempt: 0,
                     },
                     (None, LocalResource::Failed { reason, .. }) => LocalResource::Failed {
                         reason: reason.to_string(),
@@ -332,18 +230,20 @@ impl actix::Handler<TryReconcile> for ServersSupervisor {
                 server_resource_status: act.local_resources.as_resource_status(),
             });
 
-            todo!("must choose how/when to reconcile based on child resource status");
-            // match reconcile_after(&act.status) {
-            //     NextReconcile::None => {}
-            //     NextReconcile::Duration { duration } => {
-            //         ctx.notify_later(
-            //             ReconcileLater {
-            //                 prev: act.reconcile_count,
-            //             },
-            //             duration,
-            //         );
-            //     }
-            // }
+            let now = Instant::now();
+            // todo!("must choose how/when to reconcile based on child resource status");
+            // let min = act
+            //     .local_resources
+            //     .inner
+            //     .iter()
+            //     .filter_map(|(id, resource)| match resource {
+            //         LocalResource::Starting { .. } => Some(Duration::from_secs(0)),
+            //         LocalResource::Backoff { until, .. } => until.checked_duration_since(now),
+            //         LocalResource::Pending => None,
+            //         LocalResource::Ready => None,
+            //         LocalResource::Failed { .. } => None,
+            //     })
+            //     .sort();
 
             Ok(())
         }))

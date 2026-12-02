@@ -196,7 +196,7 @@ fn print_transition<W: Write>(w: &mut W, trans: &TransitionDTO) -> anyhow::Resul
             let debounce = &path_monitor_dto.debounce;
             match &path_monitor_dto.status {
                 ResourceStatus::Pending => todo!("can we be pending here?"),
-                ResourceStatus::Waiting { reason } => {
+                ResourceStatus::Starting { reason } => {
                     // todo: ("here we need to ensure input monitor is counted as a resource now");
                     let prefix = style(format!("[waiting: {reason}]")).on_yellow();
                     writeln!(w, "{prefix} {dir}")?;
@@ -207,6 +207,9 @@ fn print_transition<W: Write>(w: &mut W, trans: &TransitionDTO) -> anyhow::Resul
                 ResourceStatus::Failed { reason } => {
                     let prefix = style(format!("[failed: {reason}]")).on_red();
                     writeln!(w, "{prefix} {dir}")?;
+                }
+                ResourceStatus::Backoff { .. } => {
+                    todo!("backing off");
                 }
             }
         }

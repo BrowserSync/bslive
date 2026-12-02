@@ -1,6 +1,7 @@
 use crate::status_events::Transition;
 use crate::{DebounceDTO, ServerIdentityDTO};
 use bsnext_input::watchables::path_watchable::PathWatchable;
+use std::time::Instant;
 use typeshare::typeshare;
 
 /// @discriminator kind
@@ -154,8 +155,13 @@ pub struct InputWatchableDTO {
 pub enum ResourceStatus {
     #[default]
     Pending,
-    Waiting {
+    Starting {
         reason: String,
+    },
+    Backoff {
+        attempt: usize,
+        reason: String,
+        next_attempt_time: chrono::DateTime<chrono::Utc>,
     },
     Ready,
     Failed {

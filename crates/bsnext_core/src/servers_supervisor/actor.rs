@@ -2,14 +2,16 @@ use actix::{Actor, Addr, Recipient, Running};
 
 use crate::server::actor::ServerActor;
 
-use bsnext_input::server_config::ServerIdentity;
-use std::collections::HashMap;
-use std::net::SocketAddr;
-
 use bsnext_dto::any_event::AnyEvent;
 use bsnext_dto::server_events::ChildHandlerMinimal;
 use bsnext_dto::status_events::{ServerStatusReader, ServerStatusWriter, ServiceStatus};
 use bsnext_dto::status_events_dto::ResourceStatus;
+use bsnext_input::server_config::ServerIdentity;
+use chrono::{DateTime, Utc};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::ops::Add;
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::oneshot::Sender;
 use tracing::{span, Level};
 
@@ -29,9 +31,14 @@ pub struct ServersSupervisor {
 pub enum LocalResource {
     #[default]
     Pending,
-    Waiting {
+    Starting {
         reason: String,
-        attempts: usize,
+        attempt: usize,
+    },
+    Backoff {
+        attempt: usize,
+        reason: String,
+        until: Instant,
     },
     Ready,
     Failed {
@@ -39,19 +46,42 @@ pub enum LocalResource {
     },
 }
 
-impl From<&'_ LocalResource> for ResourceStatus {
-    fn from(value: &'_ LocalResource) -> Self {
-        match value {
+impl LocalResource {
+    fn to_status(&self, now: Instant, now_wall: SystemTime) -> ResourceStatus {
+        match self {
             LocalResource::Pending => ResourceStatus::Pending,
-            LocalResource::Waiting { reason, .. } => ResourceStatus::Waiting {
+            LocalResource::Starting { reason, .. } => ResourceStatus::Starting {
                 reason: reason.clone(),
             },
             LocalResource::Ready => ResourceStatus::Ready,
             LocalResource::Failed { reason } => ResourceStatus::Failed {
                 reason: reason.clone(),
             },
+            LocalResource::Backoff {
+                reason,
+                attempt,
+                until,
+            } => ResourceStatus::Backoff {
+                reason: reason.to_string(),
+                attempt: *attempt,
+                next_attempt_time: to_wall_clock(*until, now, now_wall),
+            },
         }
     }
+}
+
+#[test]
+fn hmm() {
+    let n = Instant::now() + Duration::from_secs(2);
+    println!("{n:?}");
+}
+
+fn to_wall_clock(target: Instant, now: Instant, wall_now: SystemTime) -> DateTime<Utc> {
+    match target.checked_duration_since(now) {
+        Some(duration_diff) => wall_now + duration_diff,
+        None => wall_now - now.duration_since(target),
+    }
+    .into()
 }
 
 #[derive(Debug, Default)]
@@ -61,17 +91,21 @@ pub struct LocalResources {
 
 impl LocalResources {
     pub(crate) fn as_resource_status(&self) -> HashMap<ServerIdentity, ResourceStatus> {
-        todo!("ResourceStatus must support a 'backoff' variant to determine when easy sub resource is safe to try again");
         let mut resource_status = HashMap::new();
+        let now = Instant::now();
+        let now_wall = SystemTime::now();
         for (path_watchable, local_resource) in &self.inner {
-            resource_status.insert(path_watchable.clone(), ResourceStatus::from(local_resource));
+            resource_status.insert(
+                path_watchable.clone(),
+                local_resource.to_status(now, now_wall),
+            );
         }
         resource_status
     }
     pub(crate) fn should_reconcile(&self) -> bool {
         self.inner
             .iter()
-            .any(|(k, v)| matches!(v, LocalResource::Pending | LocalResource::Waiting { .. }))
+            .any(|(k, v)| matches!(v, LocalResource::Pending | LocalResource::Starting { .. }))
     }
 }
 

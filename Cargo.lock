@@ -483,6 +483,7 @@ dependencies = [
  "bsnext_tracing",
  "bsnext_utils",
  "bytes",
+ "chrono",
  "clap",
  "futures",
  "futures-util",
@@ -516,6 +517,7 @@ dependencies = [
  "bsnext_output",
  "bsnext_task",
  "bsnext_tracing",
+ "chrono",
  "console 0.16.6",
  "miette",
  "serde",
@@ -826,6 +828,7 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
+ "serde",
  "wasm-bindgen",
  "windows-targets 0.52.5",
 ]

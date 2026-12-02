@@ -12,10 +12,12 @@ use bsnext_dto::server_events::{
 use bsnext_input::Input;
 use futures_util::future::join_all;
 use futures_util::FutureExt;
+use std::alloc::System;
 use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::pin::Pin;
+use std::time::{Duration, Instant};
 use tracing::{span, Instrument, Level};
 
 #[derive(actix::Message)]
@@ -51,15 +53,43 @@ impl actix::Handler<InputChanged> for ServersSupervisor {
         let shutdown = existing.difference(&incoming).collect::<HashSet<_>>();
         let patch = existing.intersection(&incoming).collect::<HashSet<_>>();
 
-        let to_skip = self
-            .local_resources
-            .inner
-            .iter()
-            .filter_map(|(server_identity, local_resource)| match local_resource {
-                LocalResource::Failed { .. } => Some(server_identity),
-                _ => None,
-            })
-            .collect::<HashSet<_>>();
+        let failed =
+            self.local_resources
+                .inner
+                .iter()
+                .filter_map(|(server_identity, local_resource)| match local_resource {
+                    LocalResource::Failed { .. } => {
+                        tracing::debug!(?server_identity, "skipping because it's failed");
+                        Some(server_identity)
+                    }
+                    _ => None,
+                });
+
+        let backing_off =
+            self.local_resources
+                .inner
+                .iter()
+                .filter_map(|(server_identity, local_resource)| match local_resource {
+                    LocalResource::Backoff { until, .. } => {
+                        let now = Instant::now();
+                        let due = until
+                            .checked_duration_since(now)
+                            .is_none_or(|v| v.is_zero());
+                        if !due {
+                            tracing::debug!(
+                                ?server_identity,
+                                "skipping because it's not due yet and is backing off"
+                            );
+                            Some(server_identity)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                });
+
+        let servers_to_skip = failed.chain(backing_off).collect::<HashSet<_>>();
+        tracing::debug!("skipping {} servers", servers_to_skip.len());
 
         let shutdown_jobs = shutdown
             .into_iter()
@@ -67,7 +97,7 @@ impl actix::Handler<InputChanged> for ServersSupervisor {
             .collect::<Vec<_>>();
 
         // skip servers marked as failed
-        let startup = startup.difference(&to_skip).collect::<HashSet<_>>();
+        let startup = startup.difference(&servers_to_skip).collect::<HashSet<_>>();
         let start_jobs = startup
             .iter()
             .filter_map(|s| {
@@ -193,4 +223,31 @@ impl actix::Handler<InputChanged> for ServersSupervisor {
             .instrument(span.clone()),
         )
     }
+}
+
+#[test]
+fn test_time_comparison() {
+    let _ = r"###
+
+    This test shows 'saturating_duration_since' -> feed it a due time and 'now'
+    and it will return the lowest duration to the next due date, or 0 if there's
+    something overdue.
+
+    ###";
+    let now = Instant::now();
+    let time_set = now - Duration::from_millis(5000);
+
+    let due_time_1 = time_set + Duration::from_secs(4);
+    let due_time_2 = time_set + Duration::from_secs(6);
+    let due_time_3 = time_set + Duration::from_secs(10);
+    let due_time_4 = time_set + Duration::from_secs(40);
+
+    let mut due_times = vec![due_time_1, due_time_2, due_time_3, due_time_4];
+    let mut times = due_times
+        .iter()
+        .map(|due| due.saturating_duration_since(now))
+        .collect::<Vec<_>>();
+
+    let min = times.iter().min();
+    assert_eq!(min, Some(&Duration::from_secs(0)));
 }

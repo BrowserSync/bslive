@@ -163,19 +163,6 @@ pub enum NextReconcile {
     },
 }
 
-fn reconcile_after(service_status: &ServiceStatus) -> NextReconcile {
-    match service_status {
-        ServiceStatus::Reconciling { .. } => NextReconcile::Duration {
-            duration: Duration::from_secs(1),
-        },
-        ServiceStatus::Degraded { .. } => NextReconcile::Duration {
-            duration: Duration::from_secs(10),
-        },
-        ServiceStatus::Idle => NextReconcile::None,
-        ServiceStatus::Ready { .. } => NextReconcile::None,
-    }
-}
-
 pub fn server_status_hash(servers: &[ServerConfig]) -> u64 {
     let mut identities = servers
         .iter()
