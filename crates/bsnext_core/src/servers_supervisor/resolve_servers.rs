@@ -114,40 +114,16 @@ impl actix::Handler<TryReconcile> for ServersSupervisor {
             .collect::<HashMap<_, _>>();
         for (index, server_config) in msg.input.servers.iter().enumerate() {
             let id = tracing::field::display(&server_config.identity);
-            let span = tracing::debug_span!("server config", index, id);
+            let span = tracing::debug_span!("input server config", index, id);
             let _g = span.enter();
             let mut entry = self
                 .local_resources
                 .inner
                 .entry(server_config.identity.clone())
                 .or_default();
-            debug!("current = {}", entry);
-            match entry {
-                LocalResource::Pending => {
-                    debug!("will set 'starting' because it was 'pending'");
-                    *entry = LocalResource::Starting {
-                        attempt: 1,
-                        reason: "init".to_string(),
-                    }
-                }
-                LocalResource::Backoff { until, attempt, .. } => {
-                    let now = Instant::now();
-                    let due = until.checked_duration_since(now).is_some();
-                    let attempt_limit = 5;
 
-                    if due && *attempt < attempt_limit {
-                        let next_attempt = *attempt + 1;
-                        debug!("will move to 'starting' from 'backing off' because it was due, attempt is now {next_attempt}");
-                        *entry = LocalResource::Starting {
-                            attempt: next_attempt,
-                            reason: "init".to_string(),
-                        }
-                    }
-                }
-                LocalResource::Starting { .. } => {}
-                LocalResource::Ready => {}
-                LocalResource::Failed { .. } => {}
-            };
+            // drive this resource forwards
+            entry.progress();
         }
         let evt = ServerStatusWriter {
             servers_status: self.status,
@@ -223,47 +199,14 @@ impl actix::Handler<TryReconcile> for ServersSupervisor {
                 let id = tracing::field::display(&server_id);
                 let _g = debug_span!("checking observed state", index, id).entered();
                 let maybe_handler = act.handlers.get(&server_id);
-                let prev_local = act.local_resources.inner.get(&server_id).expect("how?");
-                let next: LocalResource = match (maybe_handler, prev_local) {
-                    (Some(..), ..) => {
-                        debug!("observed is now ready because a handler was found");
-                        LocalResource::Ready
-                    }
-                    (None, LocalResource::Pending) => {
-                        unreachable!("this should be able to happen?")
-                    }
-                    (None, LocalResource::Starting { attempt, .. }) if *attempt == 5 => {
-                        debug!(attempt, "max attempts reached - marking as failed");
-                        LocalResource::Failed {
-                            reason: "max attempts reached".to_string(),
-                        }
-                    }
-                    (None, LocalResource::Starting { attempt, .. }) => {
-                        let next_attempt = attempt + 1;
-                        debug!(
-                            attempt.prev = attempt,
-                            attempt.next = next_attempt,
-                            "observed state is not ready, backing off by 5s"
-                        );
-                        LocalResource::Backoff {
-                            until: Instant::now() + Duration::from_secs(5),
-                            reason: "didn't start".to_string(),
-                            attempt: next_attempt,
-                        }
-                    }
-                    (None, LocalResource::Backoff { attempt, .. }) => {
-                        // we need to discover next how to transition a local resource back from being in 'backoff' to starting... web
-                        unreachable!("how the f do we get here?");
-                    }
-                    (None, LocalResource::Ready) => {
-                        unreachable!("what/how can this happen? - how can a server not have a handler now, but be marked ready?")
-                    }
-                    (None, LocalResource::Failed { reason, .. }) => LocalResource::Failed {
-                        reason: reason.to_string(),
-                    },
+                let Some(prev_local) = act.local_resources.inner.get_mut(server_id) else {
+                    todo!("how?")
                 };
-                debug!("local resource marked as {next}");
-                act.local_resources.inner.insert(server_id.clone(), next);
+                if let Some(..) = maybe_handler {
+                    prev_local.mark_ready();
+                } else {
+                    prev_local.degrade()
+                }
             }
 
             let hashes = act

@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::ops::Add;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::oneshot::Sender;
-use tracing::{span, Level};
+use tracing::{debug, span, Level};
 
 #[derive(Debug)]
 pub struct ServersSupervisor {
@@ -68,6 +68,76 @@ impl Display for LocalResource {
 }
 
 impl LocalResource {
+    pub fn progress(&mut self) {
+        debug!("current = {self}");
+        match self {
+            LocalResource::Pending => {
+                let next = LocalResource::Starting {
+                    attempt: 1,
+                    reason: "init".to_string(),
+                };
+                *self = next
+            }
+            LocalResource::Backoff { until, attempt, .. } => {
+                let now = Instant::now();
+                let due = until.checked_duration_since(now).is_some();
+                let attempt_limit = 5;
+
+                if due && *attempt < attempt_limit {
+                    let next_attempt = *attempt + 1;
+                    debug!("will move to 'starting' from 'backing off' because it was due, attempt is now {next_attempt}");
+                    *self = LocalResource::Starting {
+                        attempt: next_attempt,
+                        reason: "init".to_string(),
+                    }
+                }
+            }
+            LocalResource::Starting { .. } => {}
+            LocalResource::Ready => {}
+            LocalResource::Failed { .. } => {}
+        };
+        debug!("   next = {self}");
+    }
+    pub fn mark_ready(&mut self) {
+        *self = LocalResource::Ready;
+    }
+    pub fn degrade(&mut self) {
+        match self {
+            LocalResource::Pending => {
+                unreachable!("this should be able to happen?")
+            }
+            LocalResource::Starting { attempt, .. } if *attempt == 5 => {
+                debug!(attempt, "max attempts reached - marking as failed");
+                *self = LocalResource::Failed {
+                    reason: "max attempts reached".to_string(),
+                }
+            }
+            LocalResource::Starting { attempt, .. } => {
+                let next_attempt = *attempt + 1;
+                debug!(
+                    attempt.prev = attempt,
+                    attempt.next = next_attempt,
+                    "observed state is not ready, backing off by 5s"
+                );
+                *self = LocalResource::Backoff {
+                    until: Instant::now() + Duration::from_secs(5),
+                    reason: "didn't start".to_string(),
+                    attempt: next_attempt,
+                }
+            }
+
+            LocalResource::Backoff { .. } => {
+                unreachable!("how the f do we get here?");
+            }
+            LocalResource::Ready => {
+                unreachable!("what/how can this happen? - how can a server not have a handler now, but be marked ready?")
+            }
+            LocalResource::Failed { .. } => {
+                todo!("can it happen?")
+            }
+        }
+        debug!("local resource marked as {self}");
+    }
     fn to_status(&self, now: Instant, now_wall: SystemTime) -> ResourceStatus {
         match self {
             LocalResource::Pending => ResourceStatus::Pending,
