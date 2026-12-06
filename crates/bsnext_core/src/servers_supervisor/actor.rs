@@ -9,6 +9,7 @@ use bsnext_dto::status_events_dto::ResourceStatus;
 use bsnext_input::server_config::ServerIdentity;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
+use std::fmt::{Display, Formatter};
 use std::net::SocketAddr;
 use std::ops::Add;
 use std::time::{Duration, Instant, SystemTime};
@@ -44,6 +45,19 @@ pub enum LocalResource {
     Failed {
         reason: String,
     },
+}
+
+impl Display for LocalResource {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let str = match self {
+            LocalResource::Pending => "LocalResource::Pending",
+            LocalResource::Starting { .. } => "LocalResource::Starting",
+            LocalResource::Backoff { .. } => "LocalResource::Backoff",
+            LocalResource::Ready => "LocalResource::Ready",
+            LocalResource::Failed { .. } => "LocalResource::Failed",
+        };
+        write!(f, "{str}")
+    }
 }
 
 impl LocalResource {

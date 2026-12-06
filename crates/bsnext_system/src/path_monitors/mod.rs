@@ -55,7 +55,6 @@ struct LocalState {
 
 impl LocalState {
     pub(crate) fn as_resource_status(&self) -> HashMap<PathWatchable, ResourceStatus> {
-        todo!("ResourceStatus must support a 'backoff' variant to determine when easy sub resource is safe to try again");
         let mut resource_status = HashMap::new();
         for (path_watchable, local_resource) in &self.inner {
             resource_status.insert(path_watchable.clone(), ResourceStatus::from(local_resource));
@@ -530,7 +529,7 @@ impl actix::Handler<TryRead> for PathMonitors {
                 monitor_resource_status: act.local_state.as_resource_status(),
             });
 
-            todo!("must choose how/when to reconcile again, based on child resource status");
+            // todo!("must choose how/when to reconcile again, based on child resource status");
             // match reconcile_after(&act.status) {
             //     NextReconcile::None => {}
             //     NextReconcile::Duration { duration } => {

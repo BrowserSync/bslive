@@ -14,7 +14,7 @@ use bsnext_input::Input;
 use chrono::format::Fixed::Internal;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use tracing::debug;
+use tracing::{debug, debug_span};
 
 #[derive(actix::Message)]
 #[rtype(result = "Result<(), anyhow::Error>")]
@@ -112,11 +112,42 @@ impl actix::Handler<TryReconcile> for ServersSupervisor {
             .iter()
             .map(|s| (s.identity.clone(), s.clone()))
             .collect::<HashMap<_, _>>();
-        for server_config in &msg.input.servers {
-            self.local_resources
+        for (index, server_config) in msg.input.servers.iter().enumerate() {
+            let id = tracing::field::display(&server_config.identity);
+            let span = tracing::debug_span!("server config", index, id);
+            let _g = span.enter();
+            let mut entry = self
+                .local_resources
                 .inner
                 .entry(server_config.identity.clone())
                 .or_default();
+            debug!("current = {}", entry);
+            match entry {
+                LocalResource::Pending => {
+                    debug!("will set 'starting' because it was 'pending'");
+                    *entry = LocalResource::Starting {
+                        attempt: 1,
+                        reason: "init".to_string(),
+                    }
+                }
+                LocalResource::Backoff { until, attempt, .. } => {
+                    let now = Instant::now();
+                    let due = until.checked_duration_since(now).is_some();
+                    let attempt_limit = 5;
+
+                    if due && *attempt < attempt_limit {
+                        let next_attempt = *attempt + 1;
+                        debug!("will move to 'starting' from 'backing off' because it was due, attempt is now {next_attempt}");
+                        *entry = LocalResource::Starting {
+                            attempt: next_attempt,
+                            reason: "init".to_string(),
+                        }
+                    }
+                }
+                LocalResource::Starting { .. } => {}
+                LocalResource::Ready => {}
+                LocalResource::Failed { .. } => {}
+            };
         }
         let evt = ServerStatusWriter {
             servers_status: self.status,
@@ -126,9 +157,12 @@ impl actix::Handler<TryReconcile> for ServersSupervisor {
         let f = ctx.address().send(InputChanged { input: msg.input });
         Box::pin(f.into_actor(self).map(move |res, act, ctx| {
             let res = res?;
-            for (maybe_addr, child_result) in &res.changes {
+            for (index, (maybe_addr, child_result)) in res.changes.iter().enumerate() {
+                let id = tracing::field::display(child_result.identity());
+                let _g = debug_span!("processing results", index, id).entered();
                 match &child_result {
                     ChildResult::Stopped(id) => {
+                        debug!(server.id = ?id, "will insert 1 handler");
                         act.handlers.remove(id);
                     }
                     ChildResult::Created(c) if maybe_addr.is_some() => {
@@ -138,20 +172,27 @@ impl actix::Handler<TryReconcile> for ServersSupervisor {
                             socket_addr: c.server_handler.socket_addr,
                             content_hash: c.server_handler.content_hash,
                         };
+                        debug!("will insert 1 handler");
                         act.handlers
                             .insert(child_handler.identity.clone(), child_handler.clone());
                     }
                     ChildResult::Created(_c) => {
-                        unreachable!("can't be created without")
+                        unreachable!("how can this be reached?")
                     }
                     ChildResult::Patched(p) if maybe_addr.is_some() => {
                         // todo: must mark new content_id...
                         tracing::info!(
+                            server.id = ?p.server_handler.identity,
                             content_hash = p.server_handler.content_hash,
                             next_content_hash = p.next_content_hash,
                             "next--"
                         );
                         if let Some(t) = act.handlers.get_mut(&p.server_handler.identity) {
+                            debug!(
+                                child.hash.before = t.content_hash,
+                                child.hash.after = p.next_content_hash,
+                                "overwriting content hash"
+                            );
                             t.content_hash = p.next_content_hash;
                         }
                         if let Some(child_actor) = maybe_addr {
@@ -178,38 +219,50 @@ impl actix::Handler<TryReconcile> for ServersSupervisor {
             }
 
             // for (identity, handler) in &act.handlers {}
-            for server_id in ids {
+            for (index, server_id) in ids.iter().enumerate() {
+                let id = tracing::field::display(&server_id);
+                let _g = debug_span!("checking observed state", index, id).entered();
                 let maybe_handler = act.handlers.get(&server_id);
                 let prev_local = act.local_resources.inner.get(&server_id).expect("how?");
                 let next: LocalResource = match (maybe_handler, prev_local) {
-                    (Some(..), ..) => LocalResource::Ready,
-                    (None, LocalResource::Pending) => LocalResource::Starting {
-                        reason: "was pending...".to_string(),
-                        attempt: 1,
-                    },
-                    (None, LocalResource::Starting { attempt, .. }) => LocalResource::Backoff {
-                        until: Instant::now() + Duration::from_secs(5),
-                        reason: "didn't start".to_string(),
-                        attempt: attempt + 1,
-                    },
+                    (Some(..), ..) => {
+                        debug!("observed is now ready because a handler was found");
+                        LocalResource::Ready
+                    }
+                    (None, LocalResource::Pending) => {
+                        unreachable!("this should be able to happen?")
+                    }
                     (None, LocalResource::Starting { attempt, .. }) if *attempt == 5 => {
+                        debug!(attempt, "max attempts reached - marking as failed");
                         LocalResource::Failed {
                             reason: "max attempts reached".to_string(),
                         }
                     }
+                    (None, LocalResource::Starting { attempt, .. }) => {
+                        let next_attempt = attempt + 1;
+                        debug!(
+                            attempt.prev = attempt,
+                            attempt.next = next_attempt,
+                            "observed state is not ready, backing off by 5s"
+                        );
+                        LocalResource::Backoff {
+                            until: Instant::now() + Duration::from_secs(5),
+                            reason: "didn't start".to_string(),
+                            attempt: next_attempt,
+                        }
+                    }
                     (None, LocalResource::Backoff { attempt, .. }) => {
                         // we need to discover next how to transition a local resource back from being in 'backoff' to starting... web
-                        todo!("how the f do we get here?");
+                        unreachable!("how the f do we get here?");
                     }
-                    (None, LocalResource::Ready) => LocalResource::Starting {
-                        reason: "was ready, lost?".to_string(),
-                        attempt: 0,
-                    },
+                    (None, LocalResource::Ready) => {
+                        unreachable!("what/how can this happen? - how can a server not have a handler now, but be marked ready?")
+                    }
                     (None, LocalResource::Failed { reason, .. }) => LocalResource::Failed {
                         reason: reason.to_string(),
                     },
                 };
-                act.local_resources.inner.insert(server_id, next);
+                act.local_resources.inner.insert(server_id.clone(), next);
             }
 
             let hashes = act

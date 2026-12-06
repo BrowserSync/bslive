@@ -50,46 +50,32 @@ impl actix::Handler<InputChanged> for ServersSupervisor {
         let incoming: HashSet<_> = input.servers.iter().map(|s| s.identity.clone()).collect();
 
         let startup = incoming.difference(&existing).collect::<HashSet<_>>();
+        tracing::debug!("{} startup jobs", startup.len());
+        for server_id in &startup {
+            tracing::debug!(" -> {server_id}");
+        }
         let shutdown = existing.difference(&incoming).collect::<HashSet<_>>();
+        tracing::debug!("{} shutdown jobs", shutdown.len());
+        for server_id in &shutdown {
+            tracing::debug!(" -> {server_id}");
+        }
         let patch = existing.intersection(&incoming).collect::<HashSet<_>>();
+        tracing::debug!("{} patch jobs", patch.len());
+        for server_id in &patch {
+            tracing::debug!(" -> {server_id}");
+        }
 
-        let failed =
-            self.local_resources
-                .inner
-                .iter()
-                .filter_map(|(server_identity, local_resource)| match local_resource {
-                    LocalResource::Failed { .. } => {
-                        tracing::debug!(?server_identity, "skipping because it's failed");
-                        Some(server_identity)
-                    }
-                    _ => None,
-                });
-
-        let backing_off =
-            self.local_resources
-                .inner
-                .iter()
-                .filter_map(|(server_identity, local_resource)| match local_resource {
-                    LocalResource::Backoff { until, .. } => {
-                        let now = Instant::now();
-                        let due = until
-                            .checked_duration_since(now)
-                            .is_none_or(|v| v.is_zero());
-                        if !due {
-                            tracing::debug!(
-                                ?server_identity,
-                                "skipping because it's not due yet and is backing off"
-                            );
-                            Some(server_identity)
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                });
-
-        let servers_to_skip = failed.chain(backing_off).collect::<HashSet<_>>();
-        tracing::debug!("skipping {} servers", servers_to_skip.len());
+        let marked_only = startup
+            .into_iter()
+            .filter_map(|id| match self.local_resources.inner.get(id) {
+                Some(LocalResource::Starting { .. }) => input
+                    .servers
+                    .iter()
+                    .find(|x| x.identity == *id)
+                    .map(ToOwned::to_owned),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
 
         let shutdown_jobs = shutdown
             .into_iter()
@@ -97,14 +83,13 @@ impl actix::Handler<InputChanged> for ServersSupervisor {
             .collect::<Vec<_>>();
 
         // skip servers marked as failed
-        let startup = startup.difference(&servers_to_skip).collect::<HashSet<_>>();
-        let start_jobs = startup
+        let start_jobs = marked_only
             .iter()
-            .filter_map(|s| {
+            .filter_map(|server_config| {
                 input
                     .servers
                     .iter()
-                    .find(|x| x.identity == ***s)
+                    .find(|x| x.identity == server_config.identity)
                     .map(ToOwned::to_owned)
             })
             .collect::<Vec<_>>();
@@ -250,4 +235,34 @@ fn test_time_comparison() {
 
     let min = times.iter().min();
     assert_eq!(min, Some(&Duration::from_secs(0)));
+}
+
+#[test]
+fn test_simple_due() {
+    let _ = r"###
+
+    ###";
+    let now = Instant::now();
+    let set_time = now - Duration::from_secs(5);
+    let due_time = set_time + Duration::from_millis(5000);
+
+    let is_due = due_time.checked_duration_since(now);
+
+    assert_eq!(is_due, Some(Duration::from_secs(0)));
+}
+#[test]
+fn test_simple_due_1() {
+    let now = Instant::now();
+    let set_time = now - Duration::from_secs(5);
+    let due_time = set_time + Duration::from_millis(5001);
+    let is_overdue = due_time.checked_duration_since(now).is_some();
+    assert_eq!(is_overdue, true);
+
+    let due_time = set_time + Duration::from_millis(5000);
+    let is_due = due_time.checked_duration_since(now).is_some();
+    assert_eq!(is_due, true);
+
+    let due_time = set_time + Duration::from_millis(4999);
+    let is_due = due_time.checked_duration_since(now).is_some();
+    assert_eq!(is_due, false);
 }

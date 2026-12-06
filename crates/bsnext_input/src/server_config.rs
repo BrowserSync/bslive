@@ -3,9 +3,12 @@ use crate::playground::Playground;
 use crate::route::{MultiWatch, Route};
 use crate::{rand_word, PortError};
 use serde::{de, Deserializer};
+use std::fmt::{Display, Formatter};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::SocketAddr;
 use std::str::FromStr;
+use thiserror::__private::AsDisplay;
+use tracing::field::{Field, Visit};
 
 #[derive(Debug, Default, Hash, Clone, serde::Deserialize)]
 pub struct ServerConfig {
@@ -73,6 +76,25 @@ pub enum ServerIdentity {
         #[serde(deserialize_with = "deserialize_port")]
         port: u16,
     },
+}
+
+impl Display for ServerIdentity {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let str = match self {
+            ServerIdentity::PortNamed { port, name } => {
+                format!("ServerIdentity::PortNamed({port}, {name})")
+            }
+            ServerIdentity::Port { port } => format!("ServerIdentity::Port({port})"),
+            ServerIdentity::Both { bind_address, name } => {
+                format!("ServerIdentity::Both({bind_address}, {name})")
+            }
+            ServerIdentity::Address { bind_address } => {
+                format!("ServerIdentity::Address({bind_address})")
+            }
+            ServerIdentity::Named { name } => format!("ServerIdentity::Named({name})"),
+        };
+        write!(f, "{}", str)
+    }
 }
 
 fn deserialize_port<'de, D>(deserializer: D) -> Result<u16, D::Error>
