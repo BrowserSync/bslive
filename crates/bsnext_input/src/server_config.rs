@@ -7,8 +7,6 @@ use std::fmt::{Display, Formatter};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::SocketAddr;
 use std::str::FromStr;
-use thiserror::__private::AsDisplay;
-use tracing::field::{Field, Visit};
 
 #[derive(Debug, Default, Hash, Clone, serde::Deserialize)]
 pub struct ServerConfig {

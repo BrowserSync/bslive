@@ -138,7 +138,7 @@ impl ServiceStatus {
                     desired: desired.to_owned(),
                 }
             }
-            ServiceStatus::Degraded { desired } => {
+            ServiceStatus::Degraded { .. } => {
                 todo!("what to do when already degraded?")
             }
             ServiceStatus::Ready { observed } if observed == observed_local => {
@@ -350,7 +350,7 @@ pub fn list_hash(items: &[u64]) -> u64 {
 }
 
 pub fn active_server_status_hash(servers: &[ActiveServer]) -> u64 {
-    let mut identities = servers.iter().map(|x| x.content_hash).collect::<Vec<_>>();
+    let mut identities = servers.iter().map(|x| x.resource_hash).collect::<Vec<_>>();
     identities.sort_unstable();
 
     let mut hasher = DefaultHasher::new();

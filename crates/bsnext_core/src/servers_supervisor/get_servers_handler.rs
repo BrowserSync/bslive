@@ -16,7 +16,7 @@ impl ServersSupervisor {
                 .map(|(identity, child_handler)| ActiveServer {
                     identity: identity.clone(),
                     socket_addr: child_handler.socket_addr,
-                    content_hash: child_handler.content_hash,
+                    resource_hash: child_handler.resource_hash,
                 })
                 .collect(),
         }

@@ -13,12 +13,10 @@ use bsnext_dto::status_events::LocalResource;
 use bsnext_input::Input;
 use futures_util::future::join_all;
 use futures_util::FutureExt;
-use std::alloc::System;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::pin::Pin;
-use std::time::{Duration, Instant};
 use tracing::{span, Instrument, Level};
 
 #[derive(actix::Message)]
@@ -149,7 +147,7 @@ impl actix::Handler<InputChanged> for ServersSupervisor {
                             server_handler: ChildHandlerMinimal {
                                 identity: c.identity,
                                 socket_addr,
-                                content_hash,
+                                resource_hash: content_hash,
                             },
                         });
                         (Some(addr), evt)
@@ -167,11 +165,11 @@ impl actix::Handler<InputChanged> for ServersSupervisor {
                 let patch_futures = patch_jobs.into_iter().map(|(child, server_config)| {
                     let mut hasher = DefaultHasher::new();
                     server_config.hash(&mut hasher);
-                    let content_hash = hasher.finish();
+                    let resource_hash = hasher.finish();
                     child
                         .actor_address
                         .send(Patch { server_config })
-                        .map(move |r| (r, child, content_hash))
+                        .map(move |r| (r, child, resource_hash))
                 });
                 let results = join_all(patch_futures).await;
                 let patch_child_results =
@@ -183,7 +181,7 @@ impl actix::Handler<InputChanged> for ServersSupervisor {
                                     server_handler: child_handler.minimal(),
                                     route_change_set,
                                     client_config_change_set,
-                                    next_content_hash,
+                                    next_resource_hash: next_content_hash,
                                 });
                                 (Some(child_handler.actor_address), evt)
                             }

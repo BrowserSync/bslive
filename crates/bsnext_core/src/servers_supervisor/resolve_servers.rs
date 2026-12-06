@@ -4,16 +4,13 @@ use crate::servers_supervisor::actor::{ChildHandler, ServersSupervisor};
 use crate::servers_supervisor::input_changed_handler::InputChanged;
 use actix::ActorFutureExt;
 use actix::{AsyncContext, ResponseActFuture, WrapFuture};
-use axum::middleware::Next;
 use bsnext_dto::server_events::ChildResult;
 use bsnext_dto::status_events::{
-    server_status_hash, ServerStatusReader, ServerStatusWriter, ServiceStatus, StateValue,
+    list_hash, server_status_hash, ServerStatusReader, ServiceStatus, StateValue,
 };
 use bsnext_input::server_config::ServerConfig;
 use bsnext_input::Input;
-use chrono::format::Fixed::Internal;
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
 use tracing::{debug, debug_span};
 
 #[derive(actix::Message)]
@@ -36,11 +33,8 @@ impl actix::Handler<ResolveServers> for ServersSupervisor {
     type Result = ResponseActFuture<Self, Result<(), anyhow::Error>>;
 
     #[tracing::instrument(skip_all, name = "Handler->ResolveServers->ServersSupervisor")]
-    fn handle(&mut self, _msg: ResolveServers, ctx: &mut Self::Context) -> Self::Result {
-        let _addr = ctx.address();
-        let _sender = self.sender.clone();
+    fn handle(&mut self, _msg: ResolveServers, _ctx: &mut Self::Context) -> Self::Result {
         let local_status = self.status;
-        let _state_writer = self.state_writer.clone();
         let state_reader = self.state_reader.clone();
 
         let f = async move {
@@ -99,24 +93,17 @@ impl actix::Handler<TryReconcile> for ServersSupervisor {
     type Result = ResponseActFuture<Self, Result<(), anyhow::Error>>;
 
     fn handle(&mut self, msg: TryReconcile, ctx: &mut Self::Context) -> Self::Result {
-        let state_writer = self.state_writer.clone();
         let ids = msg
             .input
             .servers
             .iter()
             .map(|x| x.identity.clone())
             .collect::<Vec<_>>();
-        let mapping = msg
-            .input
-            .servers
-            .iter()
-            .map(|s| (s.identity.clone(), s.clone()))
-            .collect::<HashMap<_, _>>();
         for (index, server_config) in msg.input.servers.iter().enumerate() {
             let id = tracing::field::display(&server_config.identity);
             let span = tracing::debug_span!("input server config", index, id);
             let _g = span.enter();
-            let mut entry = self
+            let entry = self
                 .local_resources
                 .inner
                 .entry(server_config.identity.clone())
@@ -125,122 +112,40 @@ impl actix::Handler<TryReconcile> for ServersSupervisor {
             // drive this resource forwards
             entry.progress();
         }
-        let evt = ServerStatusWriter {
-            servers_status: self.status,
-            server_resource_status: self.local_resources.as_resource_status(),
-        };
-        state_writer.do_send(evt);
-        let f = ctx.address().send(InputChanged { input: msg.input });
-        Box::pin(f.into_actor(self).map(move |res, act, ctx| {
-            let res = res?;
-            for (index, (maybe_addr, child_result)) in res.changes.iter().enumerate() {
-                let id = tracing::field::display(child_result.identity());
-                let _g = debug_span!("processing results", index, id).entered();
-                match &child_result {
-                    ChildResult::Stopped(id) => {
-                        debug!(server.id = ?id, "will insert 1 handler");
-                        act.handlers.remove(id);
-                    }
-                    ChildResult::Created(c) if maybe_addr.is_some() => {
-                        let child_handler = ChildHandler {
-                            actor_address: maybe_addr.clone().expect("guarded above"),
-                            identity: c.server_handler.identity.clone(),
-                            socket_addr: c.server_handler.socket_addr,
-                            content_hash: c.server_handler.content_hash,
-                        };
-                        debug!("will insert 1 handler");
-                        act.handlers
-                            .insert(child_handler.identity.clone(), child_handler.clone());
-                    }
-                    ChildResult::Created(_c) => {
-                        unreachable!("how can this be reached?")
-                    }
-                    ChildResult::Patched(p) if maybe_addr.is_some() => {
-                        // todo: must mark new content_id...
-                        tracing::info!(
-                            server.id = ?p.server_handler.identity,
-                            content_hash = p.server_handler.content_hash,
-                            next_content_hash = p.next_content_hash,
-                            "next--"
-                        );
-                        if let Some(t) = act.handlers.get_mut(&p.server_handler.identity) {
-                            debug!(
-                                child.hash.before = t.content_hash,
-                                child.hash.after = p.next_content_hash,
-                                "overwriting content hash"
-                            );
-                            t.content_hash = p.next_content_hash;
-                        }
-                        if let Some(child_actor) = maybe_addr {
-                            child_actor.do_send(ClientConfigChange {
-                                change_set: p.client_config_change_set.clone(),
-                            });
-                            child_actor.do_send(RoutesUpdated {
-                                change_set: p.route_change_set.clone(),
-                            })
-                        } else {
-                            tracing::error!("missing actor addr where it was needed")
-                        }
-                    }
-                    ChildResult::Patched(p) => {
-                        debug!("ChildResult::Patched {:?}", p);
-                    }
-                    ChildResult::PatchErr(e) => {
-                        debug!("ChildResult::PatchErr {:?}", e);
-                    }
-                    ChildResult::CreateErr(e) => {
-                        debug!("ChildResult::CreateErr {:?}", e);
-                    }
-                }
-            }
 
-            // for (identity, handler) in &act.handlers {}
+        self.broadcast();
+
+        let f = ctx.address().send(InputChanged { input: msg.input });
+        Box::pin(f.into_actor(self).map(move |res, act, _ctx| {
+            let res = res?;
+
+            act.accept_changes(res);
+
             for (index, server_id) in ids.iter().enumerate() {
                 let id = tracing::field::display(&server_id);
                 let _g = debug_span!("checking observed state", index, id).entered();
-                let maybe_handler = act.handlers.get(&server_id);
-                let Some(prev_local) = act.local_resources.inner.get_mut(server_id) else {
-                    todo!("how?")
-                };
-                if let Some(..) = maybe_handler {
-                    prev_local.mark_ready();
+                if act.handlers.get(&server_id).is_some() {
+                    act.local_resources.ready(server_id);
                 } else {
-                    prev_local.degrade()
+                    act.local_resources.degrade(server_id);
                 }
             }
 
             let hashes = act
                 .handlers
-                .keys()
-                .filter_map(|x| mapping.get(x).map(ToOwned::to_owned))
-                .collect::<Vec<ServerConfig>>();
+                .iter()
+                .map(|(id, handler)| handler.resource_hash)
+                .collect::<Vec<_>>();
 
-            let list = server_status_hash(hashes.as_slice());
+            let list = list_hash(hashes.as_slice());
             let observed_local = StateValue::new(list);
-            let is_good = act.status.is(&observed_local);
+            // let is_good = act.status.is(&observed_local);
             let should_reconcile = act.local_resources.should_reconcile();
 
             act.status.set_next(&observed_local, should_reconcile);
+            act.broadcast();
 
-            state_writer.do_send(ServerStatusWriter {
-                servers_status: act.status,
-                server_resource_status: act.local_resources.as_resource_status(),
-            });
-
-            let now = Instant::now();
-            // todo!("must choose how/when to reconcile based on child resource status");
-            // let min = act
-            //     .local_resources
-            //     .inner
-            //     .iter()
-            //     .filter_map(|(id, resource)| match resource {
-            //         LocalResource::Starting { .. } => Some(Duration::from_secs(0)),
-            //         LocalResource::Backoff { until, .. } => until.checked_duration_since(now),
-            //         LocalResource::Pending => None,
-            //         LocalResource::Ready => None,
-            //         LocalResource::Failed { .. } => None,
-            //     })
-            //     .sort();
+            // schedule next reconcile
 
             Ok(())
         }))

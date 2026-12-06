@@ -1,7 +1,5 @@
 use actix::{Actor, Addr, AsyncContext, Recipient, ResponseActFuture, ResponseFuture, WrapFuture};
 use actix::{ActorFutureExt, Running};
-use bsnext_core::servers_supervisor::actor::ServersSupervisor;
-use bsnext_core::servers_supervisor::resolve_servers::ResolveServers;
 use bsnext_dto::status_events::{
     list_hash, LocalResource, MonitorStatusReader, MonitorStatusWriter, ServiceStatus, StateValue,
 };
@@ -16,7 +14,6 @@ use bsnext_path_monitor::watch_paths_msg::WatchPaths;
 use bsnext_path_monitor::PathMonitorChangeset;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use tracing::{debug, debug_span};
 
 #[derive(Debug, Default)]
@@ -26,11 +23,11 @@ struct LocalResources {
 
 impl LocalResources {
     pub(crate) fn as_resource_status(&self) -> HashMap<PathWatchable, ResourceStatus> {
-        let mut resource_status = HashMap::new();
-        for (path_watchable, local_resource) in &self.inner {
-            // resource_status.insert(path_watchable.clone(), ResourceStatus::from(local_resource));
-            todo!("conversion")
-        }
+        let resource_status = HashMap::new();
+        // for (path_watchable, local_resource) in &self.inner {
+        //     // resource_status.insert(path_watchable.clone(), ResourceStatus::from(local_resource));
+        //     todo!("conversion")
+        // }
         resource_status
     }
     pub(crate) fn should_reconcile(&self) -> bool {
@@ -327,7 +324,8 @@ impl actix::Handler<ResolveMonitors> for PathMonitors {
                         desired,
                         observed: actor.status.observed(),
                     };
-                    ctx.notify(TryReconcile { input, input_src });
+                    // todo!("trigger reconcilisation")
+                    // ctx.notify(TryReconcile { input, input_src });
                 }
             }
             Ok::<_, anyhow::Error>(())
@@ -416,7 +414,7 @@ impl actix::Handler<TryRead> for PathMonitors {
             );
             let mut hashes = vec![];
             let mut local_states: HashMap<PathWatchable, LocalResource> = HashMap::new();
-            for (path_watchable, (addr, local_resource)) in jobs {
+            for (path_watchable, (addr, _local_resource)) in jobs {
                 let hash = path_watchable.as_id();
                 let connected_result = addr.send(ConnectedWatchers).await?;
                 let is_good = connected_result.observed_len == connected_result.desired_len;
@@ -424,29 +422,7 @@ impl actix::Handler<TryRead> for PathMonitors {
                     hashes.push(hash);
                     local_states.insert(path_watchable, LocalResource::Ready);
                 } else {
-                    // let next = match local_resource {
-                    //     LocalResource::Pending => LocalResource::Waiting {
-                    //         reason: "didn't start".to_string(),
-                    //         attempts: 1,
-                    //     },
-                    //     LocalResource::Waiting { attempts, .. } if attempts == 5 => {
-                    //         LocalResource::Failed {
-                    //             reason: format!("max attempts reached ({})", attempts),
-                    //         }
-                    //     }
-                    //     LocalResource::Waiting { attempts, .. } => LocalResource::Waiting {
-                    //         reason: "didn't start".to_string(),
-                    //         attempts: attempts + 1,
-                    //     },
-                    //     LocalResource::Ready => LocalResource::Waiting {
-                    //         reason: "was ready, lost?".to_string(),
-                    //         attempts: 0,
-                    //     },
-                    //     LocalResource::Failed { reason: _ } => LocalResource::Failed {
-                    //         reason: "failed again...".to_string(),
-                    //     },
-                    // };
-                    // local_states.insert(path_watchable, next);
+                    todo!("h...")
                 }
             }
             let list = list_hash(&hashes);
@@ -465,7 +441,7 @@ impl actix::Handler<TryRead> for PathMonitors {
             Ok::<_, anyhow::Error>(result)
         };
 
-        Box::pin(future.into_actor(self).map(move |res, act, ctx| {
+        Box::pin(future.into_actor(self).map(move |res, act, _ctx| {
             let Ok(res) = res else {
                 tracing::error!("Failed to get ConnectedWatchers: {:?}", res.unwrap_err());
                 return Ok(());
