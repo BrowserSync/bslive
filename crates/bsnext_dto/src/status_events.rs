@@ -241,6 +241,12 @@ impl LocalResource {
                     reason: "max attempts reached".to_string(),
                 }
             }
+            LocalResource::Backoff { attempt, .. } if *attempt == 5 => {
+                debug!(attempt, "max attempts reached - marking as failed");
+                *self = LocalResource::Failed {
+                    reason: "max attempts reached".to_string(),
+                }
+            }
             LocalResource::Starting { attempt, .. } => {
                 let next_attempt = *attempt + 1;
                 debug!(
@@ -255,8 +261,18 @@ impl LocalResource {
                 }
             }
 
-            LocalResource::Backoff { .. } => {
-                unreachable!("how the f do we get here?");
+            LocalResource::Backoff { attempt, .. } => {
+                let next_attempt = *attempt + 1;
+                debug!(
+                    attempt.prev = attempt,
+                    attempt.next = next_attempt,
+                    "observed was already backing off, increasing by 5s"
+                );
+                *self = LocalResource::Backoff {
+                    until: Instant::now() + Duration::from_secs(5),
+                    reason: "didn't start".to_string(),
+                    attempt: next_attempt,
+                }
             }
             LocalResource::Ready => {
                 unreachable!("what/how can this happen? - how can a server not have a handler now, but be marked ready?")

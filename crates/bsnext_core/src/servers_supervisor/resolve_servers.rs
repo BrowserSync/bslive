@@ -6,11 +6,12 @@ use actix::ActorFutureExt;
 use actix::{AsyncContext, ResponseActFuture, WrapFuture};
 use bsnext_dto::server_events::ChildResult;
 use bsnext_dto::status_events::{
-    list_hash, server_status_hash, ServerStatusReader, ServiceStatus, StateValue,
+    list_hash, server_status_hash, LocalResource, ServerStatusReader, ServiceStatus, StateValue,
 };
 use bsnext_input::server_config::ServerConfig;
 use bsnext_input::Input;
 use std::collections::HashMap;
+use std::time::Instant;
 use tracing::{debug, debug_span};
 
 #[derive(actix::Message)]
@@ -116,7 +117,7 @@ impl actix::Handler<TryReconcile> for ServersSupervisor {
         self.broadcast();
 
         let f = ctx.address().send(InputChanged { input: msg.input });
-        Box::pin(f.into_actor(self).map(move |res, act, _ctx| {
+        Box::pin(f.into_actor(self).map(move |res, act, ctx| {
             let res = res?;
 
             act.accept_changes(res);
@@ -145,7 +146,32 @@ impl actix::Handler<TryReconcile> for ServersSupervisor {
             act.status.set_next(&observed_local, should_reconcile);
             act.broadcast();
 
+            let mut durations = act
+                .local_resources
+                .inner
+                .iter()
+                .filter_map(|(k, v)| match v {
+                    LocalResource::Pending => None,
+                    LocalResource::Starting { .. } => None,
+                    LocalResource::Backoff { until, .. } => {
+                        let now = Instant::now();
+                        until.checked_duration_since(now)
+                    }
+                    LocalResource::Ready => None,
+                    LocalResource::Failed { .. } => None,
+                })
+                .collect::<Vec<_>>();
+
             // schedule next reconcile
+            if let Some(due_time) = durations.iter().min() {
+                debug!("would schedule another check for: {due_time:?}");
+                ctx.notify_later(
+                    ReconcileLater {
+                        prev: act.reconcile_count,
+                    },
+                    *due_time,
+                );
+            }
 
             Ok(())
         }))

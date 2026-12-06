@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::pin::Pin;
+use std::time::Instant;
 use tracing::{span, Instrument, Level};
 
 #[derive(actix::Message)]
@@ -209,59 +210,63 @@ impl actix::Handler<InputChanged> for ServersSupervisor {
     }
 }
 
-#[test]
-fn test_time_comparison() {
-    let _ = r"###
+#[cfg(test)]
+mod test {
+    use super::*;
+    use std::time::Duration;
+    #[test]
+    fn test_time_comparison() {
+        let _ = r"###
 
     This test shows 'saturating_duration_since' -> feed it a due time and 'now'
     and it will return the lowest duration to the next due date, or 0 if there's
     something overdue.
 
     ###";
-    let now = Instant::now();
-    let time_set = now - Duration::from_millis(5000);
+        let now = Instant::now();
+        let time_set = now - Duration::from_millis(5000);
 
-    let due_time_1 = time_set + Duration::from_secs(4);
-    let due_time_2 = time_set + Duration::from_secs(6);
-    let due_time_3 = time_set + Duration::from_secs(10);
-    let due_time_4 = time_set + Duration::from_secs(40);
+        let due_time_1 = time_set + Duration::from_secs(4);
+        let due_time_2 = time_set + Duration::from_secs(6);
+        let due_time_3 = time_set + Duration::from_secs(10);
+        let due_time_4 = time_set + Duration::from_secs(40);
 
-    let mut due_times = vec![due_time_1, due_time_2, due_time_3, due_time_4];
-    let mut times = due_times
-        .iter()
-        .map(|due| due.saturating_duration_since(now))
-        .collect::<Vec<_>>();
+        let mut due_times = vec![due_time_1, due_time_2, due_time_3, due_time_4];
+        let mut times = due_times
+            .iter()
+            .map(|due| due.saturating_duration_since(now))
+            .collect::<Vec<_>>();
 
-    let min = times.iter().min();
-    assert_eq!(min, Some(&Duration::from_secs(0)));
-}
+        let min = times.iter().min();
+        assert_eq!(min, Some(&Duration::from_secs(0)));
+    }
+    #[test]
+    fn test_simple_due() {
+        let _ = r"###
 
-#[test]
-fn test_simple_due() {
-    let _ = r"###
+        ###";
+        let now = Instant::now();
+        let set_time = now - Duration::from_secs(5);
+        let due_time = set_time + Duration::from_millis(5000);
 
-    ###";
-    let now = Instant::now();
-    let set_time = now - Duration::from_secs(5);
-    let due_time = set_time + Duration::from_millis(5000);
+        let is_due = due_time.checked_duration_since(now);
 
-    let is_due = due_time.checked_duration_since(now);
+        assert_eq!(is_due, Some(Duration::from_secs(0)));
+    }
+    #[test]
+    fn test_simple_due_1() {
+        let now = Instant::now();
+        let set_time = now - Duration::from_secs(5);
+        let due_time = set_time + Duration::from_millis(5001);
+        let is_overdue = due_time.checked_duration_since(now).is_some();
+        assert_eq!(is_overdue, true);
 
-    assert_eq!(is_due, Some(Duration::from_secs(0)));
-}
-#[test]
-fn test_simple_due_1() {
-    let now = Instant::now();
-    let set_time = now - Duration::from_secs(5);
-    let due_time = set_time + Duration::from_millis(5001);
-    let is_overdue = due_time.checked_duration_since(now).is_some();
-    assert_eq!(is_overdue, true);
+        let due_time = set_time + Duration::from_millis(5000);
+        let is_due = due_time.checked_duration_since(now).is_some();
+        assert_eq!(is_due, true);
 
-    let due_time = set_time + Duration::from_millis(5000);
-    let is_due = due_time.checked_duration_since(now).is_some();
-    assert_eq!(is_due, true);
-
-    let due_time = set_time + Duration::from_millis(4999);
-    let is_due = due_time.checked_duration_since(now).is_some();
-    assert_eq!(is_due, false);
+        let due_time = set_time + Duration::from_millis(4999);
+        let is_due = due_time.checked_duration_since(now).is_some();
+        assert_eq!(is_due, false);
+    }
 }
