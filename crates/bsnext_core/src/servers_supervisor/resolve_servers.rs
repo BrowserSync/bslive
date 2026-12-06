@@ -262,6 +262,7 @@ impl actix::Handler<TryReconcile> for ServersSupervisor {
                         reason: reason.to_string(),
                     },
                 };
+                debug!("local resource marked as {next}");
                 act.local_resources.inner.insert(server_id.clone(), next);
             }
 

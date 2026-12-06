@@ -50,11 +50,18 @@ pub enum LocalResource {
 impl Display for LocalResource {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let str = match self {
-            LocalResource::Pending => "LocalResource::Pending",
-            LocalResource::Starting { .. } => "LocalResource::Starting",
-            LocalResource::Backoff { .. } => "LocalResource::Backoff",
-            LocalResource::Ready => "LocalResource::Ready",
-            LocalResource::Failed { .. } => "LocalResource::Failed",
+            LocalResource::Pending => "LocalResource::Pending".to_string(),
+            LocalResource::Starting { attempt, .. } => {
+                format!("LocalResource::Starting(attempt={attempt})")
+            }
+            LocalResource::Backoff { attempt, until, .. } => {
+                let now = Instant::now();
+                let c = SystemTime::now();
+                let t = to_wall_clock(*until, now, c);
+                format!("LocalResource::Backoff(attempt={attempt}, until={t})")
+            }
+            LocalResource::Ready => "LocalResource::Ready".to_string(),
+            LocalResource::Failed { reason } => format!("LocalResource::Failed(reason = {reason})"),
         };
         write!(f, "{str}")
     }
