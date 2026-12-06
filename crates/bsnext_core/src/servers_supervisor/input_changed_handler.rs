@@ -3,12 +3,13 @@ use crate::server::actor::ServerActor;
 use crate::server::handler_listen::Listen;
 use crate::server::handler_patch::Patch;
 use crate::server::handler_stop::Stop;
-use crate::servers_supervisor::actor::{LocalResource, ServersSupervisor};
+use crate::servers_supervisor::actor::ServersSupervisor;
 use actix::{Actor, Addr, AsyncContext};
 use bsnext_dto::server_events::{
     ChildCreated, ChildHandlerMinimal, ChildNotCreated, ChildNotPatched, ChildPatched, ChildResult,
     PatchError,
 };
+use bsnext_dto::status_events::LocalResource;
 use bsnext_input::Input;
 use futures_util::future::join_all;
 use futures_util::FutureExt;

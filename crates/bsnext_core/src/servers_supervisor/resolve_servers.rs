@@ -1,6 +1,6 @@
 use crate::server::handler_client_config::ClientConfigChange;
 use crate::server::handler_routes_updated::RoutesUpdated;
-use crate::servers_supervisor::actor::{ChildHandler, LocalResource, ServersSupervisor};
+use crate::servers_supervisor::actor::{ChildHandler, ServersSupervisor};
 use crate::servers_supervisor::input_changed_handler::InputChanged;
 use actix::ActorFutureExt;
 use actix::{AsyncContext, ResponseActFuture, WrapFuture};

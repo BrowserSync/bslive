@@ -3,7 +3,7 @@ use actix::{ActorFutureExt, Running};
 use bsnext_core::servers_supervisor::actor::ServersSupervisor;
 use bsnext_core::servers_supervisor::resolve_servers::ResolveServers;
 use bsnext_dto::status_events::{
-    list_hash, MonitorStatusReader, MonitorStatusWriter, ServiceStatus, StateValue,
+    list_hash, LocalResource, MonitorStatusReader, MonitorStatusWriter, ServiceStatus, StateValue,
 };
 use bsnext_dto::status_events_dto::ResourceStatus;
 use bsnext_fs::FsEventContext;
@@ -19,52 +19,25 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::{debug, debug_span};
 
-#[derive(Debug, Default, Clone)]
-enum LocalResource {
-    #[default]
-    Pending,
-    Waiting {
-        reason: String,
-        attempts: usize,
-    },
-    Ready,
-    Failed {
-        reason: String,
-    },
-}
-
-impl From<&'_ LocalResource> for ResourceStatus {
-    fn from(value: &'_ LocalResource) -> Self {
-        match value {
-            LocalResource::Pending => ResourceStatus::Pending,
-            LocalResource::Waiting { reason, .. } => ResourceStatus::Starting {
-                reason: reason.clone(),
-            },
-            LocalResource::Ready => ResourceStatus::Ready,
-            LocalResource::Failed { reason } => ResourceStatus::Failed {
-                reason: reason.clone(),
-            },
-        }
-    }
-}
-
 #[derive(Debug, Default)]
-struct LocalState {
+struct LocalResources {
     inner: HashMap<PathWatchable, LocalResource>,
 }
 
-impl LocalState {
+impl LocalResources {
     pub(crate) fn as_resource_status(&self) -> HashMap<PathWatchable, ResourceStatus> {
         let mut resource_status = HashMap::new();
         for (path_watchable, local_resource) in &self.inner {
-            resource_status.insert(path_watchable.clone(), ResourceStatus::from(local_resource));
+            // resource_status.insert(path_watchable.clone(), ResourceStatus::from(local_resource));
+            todo!("conversion")
         }
         resource_status
     }
     pub(crate) fn should_reconcile(&self) -> bool {
-        self.inner
-            .iter()
-            .any(|(k, v)| matches!(v, LocalResource::Pending | LocalResource::Waiting { .. }))
+        todo!("decide!")
+        // self.inner
+        //     .iter()
+        //     .any(|(k, v)| matches!(v, LocalResource::Pending | LocalResource::Waiting { .. }))
     }
 }
 
@@ -72,7 +45,7 @@ impl LocalState {
 pub struct PathMonitors {
     cwd: PathBuf,
     path_monitor_addresses: HashMap<PathWatchable, Addr<PathMonitor>>,
-    local_state: LocalState,
+    local_state: LocalResources,
     state_reader: Recipient<MonitorStatusReader>,
     state_writer: Recipient<MonitorStatusWriter>,
     status: ServiceStatus,
@@ -451,29 +424,29 @@ impl actix::Handler<TryRead> for PathMonitors {
                     hashes.push(hash);
                     local_states.insert(path_watchable, LocalResource::Ready);
                 } else {
-                    let next = match local_resource {
-                        LocalResource::Pending => LocalResource::Waiting {
-                            reason: "didn't start".to_string(),
-                            attempts: 1,
-                        },
-                        LocalResource::Waiting { attempts, .. } if attempts == 5 => {
-                            LocalResource::Failed {
-                                reason: format!("max attempts reached ({})", attempts),
-                            }
-                        }
-                        LocalResource::Waiting { attempts, .. } => LocalResource::Waiting {
-                            reason: "didn't start".to_string(),
-                            attempts: attempts + 1,
-                        },
-                        LocalResource::Ready => LocalResource::Waiting {
-                            reason: "was ready, lost?".to_string(),
-                            attempts: 0,
-                        },
-                        LocalResource::Failed { reason: _ } => LocalResource::Failed {
-                            reason: "failed again...".to_string(),
-                        },
-                    };
-                    local_states.insert(path_watchable, next);
+                    // let next = match local_resource {
+                    //     LocalResource::Pending => LocalResource::Waiting {
+                    //         reason: "didn't start".to_string(),
+                    //         attempts: 1,
+                    //     },
+                    //     LocalResource::Waiting { attempts, .. } if attempts == 5 => {
+                    //         LocalResource::Failed {
+                    //             reason: format!("max attempts reached ({})", attempts),
+                    //         }
+                    //     }
+                    //     LocalResource::Waiting { attempts, .. } => LocalResource::Waiting {
+                    //         reason: "didn't start".to_string(),
+                    //         attempts: attempts + 1,
+                    //     },
+                    //     LocalResource::Ready => LocalResource::Waiting {
+                    //         reason: "was ready, lost?".to_string(),
+                    //         attempts: 0,
+                    //     },
+                    //     LocalResource::Failed { reason: _ } => LocalResource::Failed {
+                    //         reason: "failed again...".to_string(),
+                    //     },
+                    // };
+                    // local_states.insert(path_watchable, next);
                 }
             }
             let list = list_hash(&hashes);
@@ -503,7 +476,7 @@ impl actix::Handler<TryRead> for PathMonitors {
                     observed_status: observed_local,
                     local_states,
                 } => {
-                    act.local_state = LocalState {
+                    act.local_state = LocalResources {
                         inner: local_states,
                     };
                     let should_reconcile = act.local_state.should_reconcile();
@@ -514,7 +487,7 @@ impl actix::Handler<TryRead> for PathMonitors {
                     local_states,
                 } => {
                     tracing::debug!("local result was not ready, setting to reconciling...");
-                    act.local_state = LocalState {
+                    act.local_state = LocalResources {
                         inner: local_states,
                     };
                     let observed_prev = act.status.observed();
@@ -524,6 +497,7 @@ impl actix::Handler<TryRead> for PathMonitors {
                     };
                 }
             }
+
             state_writer.do_send(MonitorStatusWriter {
                 monitor_status: act.status,
                 monitor_resource_status: act.local_state.as_resource_status(),

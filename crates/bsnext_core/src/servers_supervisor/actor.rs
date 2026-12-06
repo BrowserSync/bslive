@@ -4,7 +4,9 @@ use crate::server::actor::ServerActor;
 
 use bsnext_dto::any_event::AnyEvent;
 use bsnext_dto::server_events::ChildHandlerMinimal;
-use bsnext_dto::status_events::{ServerStatusReader, ServerStatusWriter, ServiceStatus};
+use bsnext_dto::status_events::{
+    LocalResource, ServerStatusReader, ServerStatusWriter, ServiceStatus,
+};
 use bsnext_dto::status_events_dto::ResourceStatus;
 use bsnext_input::server_config::ServerIdentity;
 use chrono::{DateTime, Utc};
@@ -26,139 +28,6 @@ pub struct ServersSupervisor {
     pub reconcile_count: usize,
     tx: Option<Sender<()>>,
     pub(crate) status: ServiceStatus,
-}
-
-#[derive(Debug, Default, Clone)]
-pub enum LocalResource {
-    #[default]
-    Pending,
-    Starting {
-        reason: String,
-        attempt: usize,
-    },
-    Backoff {
-        attempt: usize,
-        reason: String,
-        until: Instant,
-    },
-    Ready,
-    Failed {
-        reason: String,
-    },
-}
-
-impl Display for LocalResource {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let str = match self {
-            LocalResource::Pending => "LocalResource::Pending".to_string(),
-            LocalResource::Starting { attempt, .. } => {
-                format!("LocalResource::Starting(attempt={attempt})")
-            }
-            LocalResource::Backoff { attempt, until, .. } => {
-                let now = Instant::now();
-                let c = SystemTime::now();
-                let t = to_wall_clock(*until, now, c);
-                format!("LocalResource::Backoff(attempt={attempt}, until={t})")
-            }
-            LocalResource::Ready => "LocalResource::Ready".to_string(),
-            LocalResource::Failed { reason } => format!("LocalResource::Failed(reason = {reason})"),
-        };
-        write!(f, "{str}")
-    }
-}
-
-impl LocalResource {
-    pub fn progress(&mut self) {
-        debug!("current = {self}");
-        match self {
-            LocalResource::Pending => {
-                let next = LocalResource::Starting {
-                    attempt: 1,
-                    reason: "init".to_string(),
-                };
-                *self = next
-            }
-            LocalResource::Backoff { until, attempt, .. } => {
-                let now = Instant::now();
-                let due = until.checked_duration_since(now).is_some();
-                let attempt_limit = 5;
-
-                if due && *attempt < attempt_limit {
-                    let next_attempt = *attempt + 1;
-                    debug!("will move to 'starting' from 'backing off' because it was due, attempt is now {next_attempt}");
-                    *self = LocalResource::Starting {
-                        attempt: next_attempt,
-                        reason: "init".to_string(),
-                    }
-                }
-            }
-            LocalResource::Starting { .. } => {}
-            LocalResource::Ready => {}
-            LocalResource::Failed { .. } => {}
-        };
-        debug!("   next = {self}");
-    }
-    pub fn mark_ready(&mut self) {
-        *self = LocalResource::Ready;
-    }
-    pub fn degrade(&mut self) {
-        match self {
-            LocalResource::Pending => {
-                unreachable!("this should be able to happen?")
-            }
-            LocalResource::Starting { attempt, .. } if *attempt == 5 => {
-                debug!(attempt, "max attempts reached - marking as failed");
-                *self = LocalResource::Failed {
-                    reason: "max attempts reached".to_string(),
-                }
-            }
-            LocalResource::Starting { attempt, .. } => {
-                let next_attempt = *attempt + 1;
-                debug!(
-                    attempt.prev = attempt,
-                    attempt.next = next_attempt,
-                    "observed state is not ready, backing off by 5s"
-                );
-                *self = LocalResource::Backoff {
-                    until: Instant::now() + Duration::from_secs(5),
-                    reason: "didn't start".to_string(),
-                    attempt: next_attempt,
-                }
-            }
-
-            LocalResource::Backoff { .. } => {
-                unreachable!("how the f do we get here?");
-            }
-            LocalResource::Ready => {
-                unreachable!("what/how can this happen? - how can a server not have a handler now, but be marked ready?")
-            }
-            LocalResource::Failed { .. } => {
-                todo!("can it happen?")
-            }
-        }
-        debug!("local resource marked as {self}");
-    }
-    fn to_status(&self, now: Instant, now_wall: SystemTime) -> ResourceStatus {
-        match self {
-            LocalResource::Pending => ResourceStatus::Pending,
-            LocalResource::Starting { reason, .. } => ResourceStatus::Starting {
-                reason: reason.clone(),
-            },
-            LocalResource::Ready => ResourceStatus::Ready,
-            LocalResource::Failed { reason } => ResourceStatus::Failed {
-                reason: reason.clone(),
-            },
-            LocalResource::Backoff {
-                reason,
-                attempt,
-                until,
-            } => ResourceStatus::Backoff {
-                reason: reason.to_string(),
-                attempt: *attempt,
-                next_attempt_time: to_wall_clock(*until, now, now_wall),
-            },
-        }
-    }
 }
 
 #[test]
@@ -185,11 +54,8 @@ impl LocalResources {
         let mut resource_status = HashMap::new();
         let now = Instant::now();
         let now_wall = SystemTime::now();
-        for (path_watchable, local_resource) in &self.inner {
-            resource_status.insert(
-                path_watchable.clone(),
-                local_resource.to_status(now, now_wall),
-            );
+        for (server_id, local_resource) in &self.inner {
+            resource_status.insert(server_id.clone(), local_resource.to_status(now, now_wall));
         }
         resource_status
     }
