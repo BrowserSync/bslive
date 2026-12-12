@@ -22,6 +22,8 @@ pub mod server_events;
 pub mod startup_events;
 pub mod task_events;
 
+pub mod local_resource;
+pub mod service_status;
 pub mod status_events;
 pub mod status_events_dto;
 

@@ -1,18 +1,18 @@
-use actix::{Actor, Addr, Recipient, Running};
+use actix::{Actor, Addr, AsyncContext, Recipient, Running};
 
 use crate::server::actor::ServerActor;
 
 use crate::server::handler_client_config::ClientConfigChange;
 use crate::server::handler_routes_updated::RoutesUpdated;
 use crate::servers_supervisor::input_changed_handler::InputChangedResponse;
+use crate::servers_supervisor::resolve_servers::ResolveServers;
 use bsnext_dto::any_event::AnyEvent;
+use bsnext_dto::local_resource::{LocalResource, StartupPolicy};
 use bsnext_dto::server_events::{ChildHandlerMinimal, ChildResult};
-use bsnext_dto::status_events::{
-    LocalResource, ServerStatusReader, ServerStatusWriter, ServiceStatus,
-};
+use bsnext_dto::service_status::ServiceStatus;
+use bsnext_dto::status_events::{list_hash, ServerStatusReader, ServerStatusWriter, StateValue};
 use bsnext_dto::status_events_dto::ResourceStatus;
-use bsnext_input::server_config::ServerIdentity;
-use chrono::{DateTime, Utc};
+use bsnext_input::server_config::{ServerConfig, ServerIdentity};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime};
@@ -22,6 +22,7 @@ use tracing::{debug, debug_span, span, Level};
 #[derive(Debug)]
 pub struct ServersSupervisor {
     pub(crate) handlers: std::collections::HashMap<ServerIdentity, ChildHandler>,
+    #[allow(unused)]
     pub(crate) sender: tokio::sync::mpsc::Sender<AnyEvent>,
     pub(crate) state_reader: Recipient<ServerStatusReader>,
     pub(crate) state_writer: Recipient<ServerStatusWriter>,
@@ -31,27 +32,13 @@ pub struct ServersSupervisor {
     pub(crate) status: ServiceStatus,
 }
 
-#[test]
-fn hmm() {
-    let n = Instant::now() + Duration::from_secs(2);
-    println!("{n:?}");
-}
-
-fn to_wall_clock(target: Instant, now: Instant, wall_now: SystemTime) -> DateTime<Utc> {
-    match target.checked_duration_since(now) {
-        Some(duration_diff) => wall_now + duration_diff,
-        None => wall_now - now.duration_since(target),
-    }
-    .into()
-}
-
 #[derive(Debug, Default)]
 pub struct LocalResources {
     pub inner: HashMap<ServerIdentity, LocalResource>,
 }
 
 impl LocalResources {
-    pub(crate) fn as_resource_status(&self) -> HashMap<ServerIdentity, ResourceStatus> {
+    pub fn as_resource_status(&self) -> HashMap<ServerIdentity, ResourceStatus> {
         let mut resource_status = HashMap::new();
         let now = Instant::now();
         let now_wall = SystemTime::now();
@@ -60,7 +47,7 @@ impl LocalResources {
         }
         resource_status
     }
-    pub(crate) fn should_reconcile(&self) -> bool {
+    pub fn should_reconcile(&self) -> bool {
         self.inner
             .iter()
             .any(|(_k, v)| matches!(v, LocalResource::Pending | LocalResource::Starting { .. }))
@@ -74,6 +61,17 @@ impl LocalResources {
         self.inner
             .entry(id.clone())
             .and_modify(|prev| prev.degrade());
+    }
+    pub fn next_reconcile_from(&self, now: Instant) -> Option<Duration> {
+        let durations = self
+            .inner
+            .iter()
+            .filter_map(|(_k, v)| match v {
+                LocalResource::Backoff { until, .. } => until.checked_duration_since(now),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        durations.into_iter().min()
     }
 }
 
@@ -114,17 +112,23 @@ impl ServersSupervisor {
         }
     }
 
-    #[tracing::instrument(skip_self)]
+    #[tracing::instrument(skip(self))]
     pub fn broadcast(&mut self) {
-        debug!("will broadcast current state");
+        debug!("will broadcast current servers state");
         let state_writer = self.state_writer.clone();
+        let with_handlers = self
+            .handlers
+            .iter()
+            .map(|(id, handler)| (id.clone(), handler.socket_addr))
+            .collect::<HashMap<ServerIdentity, _>>();
         state_writer.do_send(ServerStatusWriter {
             servers_status: self.status,
             server_resource_status: self.local_resources.as_resource_status(),
+            with_handlers,
         });
     }
 
-    pub fn accept_changes(&mut self, changed: InputChangedResponse) {
+    pub fn update_handlers(&mut self, changed: InputChangedResponse) {
         for (index, (maybe_addr, child_result)) in changed.changes.iter().enumerate() {
             let id = tracing::field::display(child_result.identity());
             let _g = debug_span!("processing results", index, id).entered();
@@ -186,6 +190,60 @@ impl ServersSupervisor {
             }
         }
     }
+
+    pub fn reflect_desired_resource_state(&mut self, servers: &[ServerConfig]) {
+        for (index, server_config) in servers.iter().enumerate() {
+            let id = tracing::field::display(&server_config.identity);
+            let span = tracing::debug_span!("input server config", index, id);
+            let _g = span.enter();
+            let entry = self
+                .local_resources
+                .inner
+                .entry(server_config.identity.clone())
+                .or_default();
+
+            // drive this resource forward
+            *entry = entry.progress(Instant::now(), StartupPolicy::default());
+        }
+    }
+
+    pub fn reflect_observed_state(&mut self, ids: Vec<ServerIdentity>) {
+        // reflect observed state into local_resources
+        for (index, server_id) in ids.iter().enumerate() {
+            let id = tracing::field::display(&server_id);
+            let _g = debug_span!("checking observed state", index, id).entered();
+            if self.handlers.get(&server_id).is_some() {
+                self.local_resources.ready(server_id);
+            } else {
+                self.local_resources.degrade(server_id);
+            }
+        }
+
+        let observed_hashes = self
+            .handlers
+            .iter()
+            .map(|(_id, handler)| handler.resource_hash)
+            .collect::<Vec<_>>();
+
+        let list = list_hash(observed_hashes.as_slice());
+        let observed_local = StateValue::new(list);
+        // let is_good = act.status.is(&observed_local);
+        let should_reconcile = self.local_resources.should_reconcile();
+        self.status = self.status.progress(&observed_local, should_reconcile);
+    }
+
+    pub fn schedule_next(&self) -> Option<(Duration, ReconcileLater)> {
+        self.local_resources
+            .next_reconcile_from(Instant::now())
+            .map(|v| {
+                (
+                    v,
+                    ReconcileLater {
+                        prev: self.reconcile_count,
+                    },
+                )
+            })
+    }
 }
 
 impl Actor for ServersSupervisor {
@@ -235,5 +293,23 @@ impl actix::Handler<ChildStopped> for ServersSupervisor {
             "Handler<Stopped> remaining handlers: {}",
             self.handlers.len()
         )
+    }
+}
+
+#[derive(Debug, Hash, Clone, Copy, actix::Message)]
+#[rtype(result = "()")]
+pub struct ReconcileLater {
+    prev: usize,
+}
+
+impl actix::Handler<ReconcileLater> for ServersSupervisor {
+    type Result = ();
+
+    fn handle(&mut self, msg: ReconcileLater, ctx: &mut Self::Context) -> Self::Result {
+        if msg.prev != self.reconcile_count {
+            tracing::debug!(?msg.prev, ?self.reconcile_count, "bail");
+            return ();
+        }
+        ctx.notify(ResolveServers)
     }
 }

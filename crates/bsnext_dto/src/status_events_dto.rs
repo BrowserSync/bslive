@@ -1,6 +1,7 @@
 use crate::status_events::Transition;
 use crate::{DebounceDTO, ServerIdentityDTO};
 use bsnext_input::watchables::path_watchable::PathWatchable;
+use std::net::SocketAddr;
 use typeshare::typeshare;
 
 /// @discriminator kind
@@ -16,8 +17,9 @@ impl From<Transition> for TransitionDTO {
     fn from(value: Transition) -> Self {
         match value {
             Transition::Server(server_resource) => Self::Server(ServerResourceDTO {
-                server: ServerIdentityDTO::from(&server_resource.server),
+                server: ServerIdentityDTO::from(&server_resource.server_id),
                 status: server_resource.status,
+                socket_addr: server_resource.socket_addr,
             }),
             Transition::PathMonitor(path_monitor_resource) => {
                 Self::PathMonitor(PathMonitorResourceDTO {
@@ -35,6 +37,7 @@ impl From<Transition> for TransitionDTO {
 pub struct ServerResourceDTO {
     pub status: ResourceStatus,
     pub server: ServerIdentityDTO,
+    pub socket_addr: Option<SocketAddr>,
 }
 
 #[typeshare]

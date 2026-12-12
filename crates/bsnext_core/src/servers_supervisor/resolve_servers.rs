@@ -1,18 +1,11 @@
-use crate::server::handler_client_config::ClientConfigChange;
-use crate::server::handler_routes_updated::RoutesUpdated;
-use crate::servers_supervisor::actor::{ChildHandler, ServersSupervisor};
+use crate::servers_supervisor::actor::ServersSupervisor;
 use crate::servers_supervisor::input_changed_handler::InputChanged;
 use actix::ActorFutureExt;
 use actix::{AsyncContext, ResponseActFuture, WrapFuture};
-use bsnext_dto::server_events::ChildResult;
-use bsnext_dto::status_events::{
-    list_hash, server_status_hash, LocalResource, ServerStatusReader, ServiceStatus, StateValue,
-};
-use bsnext_input::server_config::ServerConfig;
+use bsnext_dto::service_status::ServiceStatus;
+use bsnext_dto::status_events::ServerStatusReader;
 use bsnext_input::Input;
-use std::collections::HashMap;
-use std::time::Instant;
-use tracing::{debug, debug_span};
+use tracing::debug;
 
 #[derive(actix::Message)]
 #[rtype(result = "Result<(), anyhow::Error>")]
@@ -100,98 +93,25 @@ impl actix::Handler<TryReconcile> for ServersSupervisor {
             .iter()
             .map(|x| x.identity.clone())
             .collect::<Vec<_>>();
-        for (index, server_config) in msg.input.servers.iter().enumerate() {
-            let id = tracing::field::display(&server_config.identity);
-            let span = tracing::debug_span!("input server config", index, id);
-            let _g = span.enter();
-            let entry = self
-                .local_resources
-                .inner
-                .entry(server_config.identity.clone())
-                .or_default();
 
-            // drive this resource forwards
-            entry.progress();
-        }
-
+        self.reflect_desired_resource_state(&msg.input.servers);
         self.broadcast();
 
         let f = ctx.address().send(InputChanged { input: msg.input });
         Box::pin(f.into_actor(self).map(move |res, act, ctx| {
             let res = res?;
 
-            act.accept_changes(res);
-
-            for (index, server_id) in ids.iter().enumerate() {
-                let id = tracing::field::display(&server_id);
-                let _g = debug_span!("checking observed state", index, id).entered();
-                if act.handlers.get(&server_id).is_some() {
-                    act.local_resources.ready(server_id);
-                } else {
-                    act.local_resources.degrade(server_id);
-                }
-            }
-
-            let hashes = act
-                .handlers
-                .iter()
-                .map(|(id, handler)| handler.resource_hash)
-                .collect::<Vec<_>>();
-
-            let list = list_hash(hashes.as_slice());
-            let observed_local = StateValue::new(list);
-            // let is_good = act.status.is(&observed_local);
-            let should_reconcile = act.local_resources.should_reconcile();
-
-            act.status.set_next(&observed_local, should_reconcile);
+            // write internal state
+            act.update_handlers(res);
+            act.reflect_observed_state(ids);
             act.broadcast();
 
-            let mut durations = act
-                .local_resources
-                .inner
-                .iter()
-                .filter_map(|(k, v)| match v {
-                    LocalResource::Pending => None,
-                    LocalResource::Starting { .. } => None,
-                    LocalResource::Backoff { until, .. } => {
-                        let now = Instant::now();
-                        until.checked_duration_since(now)
-                    }
-                    LocalResource::Ready => None,
-                    LocalResource::Failed { .. } => None,
-                })
-                .collect::<Vec<_>>();
-
-            // schedule next reconcile
-            if let Some(due_time) = durations.iter().min() {
-                debug!("would schedule another check for: {due_time:?}");
-                ctx.notify_later(
-                    ReconcileLater {
-                        prev: act.reconcile_count,
-                    },
-                    *due_time,
-                );
+            if let Some((when, what)) = act.schedule_next() {
+                debug!("would schedule another for: {when:?}");
+                ctx.notify_later(what, when);
             }
 
             Ok(())
         }))
-    }
-}
-
-#[derive(Debug, Hash, Clone, Copy, actix::Message)]
-#[rtype(result = "()")]
-struct ReconcileLater {
-    prev: usize,
-}
-
-impl actix::Handler<ReconcileLater> for ServersSupervisor {
-    type Result = ();
-
-    fn handle(&mut self, msg: ReconcileLater, ctx: &mut Self::Context) -> Self::Result {
-        if msg.prev != self.reconcile_count {
-            tracing::debug!(?msg.prev, ?self.reconcile_count, "bail");
-            return ();
-        }
-        ctx.notify(ResolveServers)
     }
 }

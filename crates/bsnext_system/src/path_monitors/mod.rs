@@ -1,8 +1,8 @@
 use actix::{Actor, Addr, AsyncContext, Recipient, ResponseActFuture, ResponseFuture, WrapFuture};
 use actix::{ActorFutureExt, Running};
-use bsnext_dto::status_events::{
-    list_hash, LocalResource, MonitorStatusReader, MonitorStatusWriter, ServiceStatus, StateValue,
-};
+use bsnext_dto::local_resource::LocalResource;
+use bsnext_dto::service_status::ServiceStatus;
+use bsnext_dto::status_events::{list_hash, MonitorStatusReader, MonitorStatusWriter, StateValue};
 use bsnext_dto::status_events_dto::ResourceStatus;
 use bsnext_fs::FsEventContext;
 use bsnext_input::input_src::InputSrc;
@@ -312,13 +312,13 @@ impl actix::Handler<ResolveMonitors> for PathMonitors {
             Ok(Some((expected_id, input, input_srcs)))
         };
 
-        Box::pin(future.into_actor(self).map(|res: anyhow::Result<_>, actor, ctx| {
+        Box::pin(future.into_actor(self).map(|res: anyhow::Result<_>, actor, _ctx| {
             let res = res?;
             match res {
                 None => {
                     tracing::debug!("--- we decided there's nothing to do because local and remote states match")
                 }
-                Some((desired, input, input_src)) => {
+                Some((desired, _input, _input_src)) => {
                     tracing::debug!("+++ There's something to reconcile...");
                     actor.status = ServiceStatus::Reconciling {
                         desired,
@@ -456,7 +456,7 @@ impl actix::Handler<TryRead> for PathMonitors {
                         inner: local_states,
                     };
                     let should_reconcile = act.local_state.should_reconcile();
-                    act.status.set_next(&observed_local, should_reconcile);
+                    act.status = act.status.progress(&observed_local, should_reconcile);
                 }
                 LocalResult::NotReady {
                     observed_status: observed_local,

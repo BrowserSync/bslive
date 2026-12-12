@@ -189,24 +189,49 @@ fn print_transition<W: Write>(w: &mut W, trans: &TransitionDTO) -> anyhow::Resul
         TransitionDTO::Server(server_dto) => {
             // let server_display = server_display(server_dto.server, server_dto.)
             // write!(w, "{}", server_dto.server)?
-            dbg!(server_dto);
+            let desc = server_iden(&server_dto.server);
+            match &server_dto.status {
+                ResourceStatus::Pending => todo!("no?"),
+                ResourceStatus::Starting { .. } => {
+                    let prefix = style("[starting]").on_yellow();
+                    writeln!(w, "{prefix} {desc}")?;
+                }
+                ResourceStatus::Backoff {
+                    next_attempt_time, ..
+                } => {
+                    let prefix =
+                        style(format!("[backing off until: {}]", next_attempt_time)).on_cyan();
+                    writeln!(w, "{prefix} {desc}")?;
+                }
+                ResourceStatus::Ready => {
+                    let Some(addr) = server_dto.socket_addr else {
+                        todo!("bug?")
+                    };
+                    let string = server_display(&server_dto.server, &addr.to_string());
+                    writeln!(w, "[✅ serving] {string}")?;
+                }
+                ResourceStatus::Failed { reason } => {
+                    let prefix = style(format!("[failed: {reason}]")).on_red();
+                    writeln!(w, "{prefix} {desc}")?;
+                }
+            }
         }
         TransitionDTO::PathMonitor(path_monitor_dto) => {
-            let dir = path_monitor_dto.watchable.display_paths();
+            let desc = path_monitor_dto.watchable.display_paths();
             let debounce = &path_monitor_dto.debounce;
             match &path_monitor_dto.status {
                 ResourceStatus::Pending => todo!("can we be pending here?"),
                 ResourceStatus::Starting { reason } => {
                     // todo: ("here we need to ensure input monitor is counted as a resource now");
                     let prefix = style(format!("[waiting: {reason}]")).on_yellow();
-                    writeln!(w, "{prefix} {dir}")?;
+                    writeln!(w, "{prefix} {desc}")?;
                 }
                 ResourceStatus::Ready => {
-                    writeln!(w, "[watching {debounce}] {dir}")?;
+                    writeln!(w, "[watching {debounce}] {desc}")?;
                 }
                 ResourceStatus::Failed { reason } => {
                     let prefix = style(format!("[failed: {reason}]")).on_red();
-                    writeln!(w, "{prefix} {dir}")?;
+                    writeln!(w, "{prefix} {desc}")?;
                 }
                 ResourceStatus::Backoff { .. } => {
                     todo!("backing off");
@@ -366,7 +391,7 @@ pub fn print_server_updates(evts: &[ServerChangeDTO]) -> Vec<String> {
                 )]
             }
             ServerChangeDTO::Stopped { identity } => {
-                vec![format!("[stopped] {}", iden(identity))]
+                vec![format!("[stopped] {}", server_iden(identity))]
             }
             ServerChangeDTO::CreateErr { error } => {
                 vec![format!("[server] did not create, reason: {}", error)]
@@ -379,15 +404,19 @@ pub fn print_server_updates(evts: &[ServerChangeDTO]) -> Vec<String> {
                 let mut lines = vec![];
                 // todo: determine WHICH changes were actually applied (instead of saying everything was patched)
                 for x in changed {
-                    lines.push(format!("[patched] {} {:?}", iden(identity), x));
+                    lines.push(format!("[patched] {} {:?}", server_iden(identity), x));
                 }
                 for x in added {
-                    lines.push(format!("[added] {} {:?}", iden(identity), x));
+                    lines.push(format!("[added] {} {:?}", server_iden(identity), x));
                 }
                 lines
             }
             ServerChangeDTO::PatchErr { error, identity } => {
-                vec![format!("[patch] error {} {} ", iden(identity), error)]
+                vec![format!(
+                    "[patch] error {} {} ",
+                    server_iden(identity),
+                    error
+                )]
             }
         })
         .collect()
@@ -396,24 +425,24 @@ pub fn print_server_updates(evts: &[ServerChangeDTO]) -> Vec<String> {
 fn server_display(identity_dto: &ServerIdentityDTO, socket_addr: &str) -> String {
     match &identity_dto {
         ServerIdentityDTO::Both { name, .. } => {
-            format!("[server] [{name}] http://{socket_addr}")
+            format!("[{name}] http://{socket_addr}")
         }
         ServerIdentityDTO::Address { .. } => {
-            format!("[server] http://{socket_addr}")
+            format!("http://{socket_addr}")
         }
         ServerIdentityDTO::Named { name } => {
-            format!("[server] [{name}] http://{socket_addr}")
+            format!("[{name}] http://{socket_addr}")
         }
         ServerIdentityDTO::Port { port } => {
-            format!("[server] [{port}] http://{socket_addr}")
+            format!("[{port}] http://{socket_addr}")
         }
         ServerIdentityDTO::PortNamed { name, .. } => {
-            format!("[server] [{name}] http://{socket_addr}")
+            format!("[{name}] http://{socket_addr}")
         }
     }
 }
 
-fn iden(identity_dto: &ServerIdentityDTO) -> String {
+fn server_iden(identity_dto: &ServerIdentityDTO) -> String {
     match identity_dto {
         ServerIdentityDTO::Both { name, bind_address } => format!("[{name}] {bind_address}"),
         ServerIdentityDTO::Address { bind_address } => bind_address.to_string(),

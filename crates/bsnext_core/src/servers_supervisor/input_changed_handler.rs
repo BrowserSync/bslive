@@ -5,11 +5,11 @@ use crate::server::handler_patch::Patch;
 use crate::server::handler_stop::Stop;
 use crate::servers_supervisor::actor::ServersSupervisor;
 use actix::{Actor, Addr, AsyncContext};
+use bsnext_dto::local_resource::LocalResource;
 use bsnext_dto::server_events::{
     ChildCreated, ChildHandlerMinimal, ChildNotCreated, ChildNotPatched, ChildPatched, ChildResult,
     PatchError,
 };
-use bsnext_dto::status_events::LocalResource;
 use bsnext_input::Input;
 use futures_util::future::join_all;
 use futures_util::FutureExt;
@@ -17,7 +17,6 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::pin::Pin;
-use std::time::Instant;
 use tracing::{span, Instrument, Level};
 
 #[derive(actix::Message)]
@@ -65,7 +64,7 @@ impl actix::Handler<InputChanged> for ServersSupervisor {
             tracing::debug!(" -> {server_id}");
         }
 
-        let marked_only = startup
+        let marked_starting_only = startup
             .into_iter()
             .filter_map(|id| match self.local_resources.inner.get(id) {
                 Some(LocalResource::Starting { .. }) => input
@@ -83,7 +82,7 @@ impl actix::Handler<InputChanged> for ServersSupervisor {
             .collect::<Vec<_>>();
 
         // skip servers marked as failed
-        let start_jobs = marked_only
+        let start_jobs = marked_starting_only
             .iter()
             .filter_map(|server_config| {
                 input
@@ -213,7 +212,7 @@ impl actix::Handler<InputChanged> for ServersSupervisor {
 #[cfg(test)]
 mod test {
     use super::*;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     #[test]
     fn test_time_comparison() {
         let _ = r"###

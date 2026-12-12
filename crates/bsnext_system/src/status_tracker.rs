@@ -3,9 +3,10 @@ use actix::{Actor, Handler, ResponseFuture};
 use actix_rt::Arbiter;
 use bsnext_dto::any_event::AnyEvent;
 use bsnext_dto::external_events::ExternalEventsDTO;
+use bsnext_dto::service_status::ServiceStatus;
 use bsnext_dto::status_events::{
     monitor_status_hash, server_status_hash, MonitorStatusReader, MonitorStatusWriter,
-    ServerStatusReader, ServerStatusWriter, ServiceStatus, StateValue, Transition,
+    ServerStatusReader, ServerStatusWriter, StateValue, Transition,
 };
 use bsnext_dto::status_events_dto::{ResourceStatus, TransitionDTO};
 use bsnext_input::input_src::InputSrc;
@@ -176,7 +177,29 @@ impl Handler<ServerStatusWriter> for StatusTracker {
         let _g = span.enter();
         tracing::info!("status writer for servers");
         tracing::info!(prev.status = ?self.servers_status, " --> ");
+        tracing::info!(prev.resource_status = ?self.server_resource_status, " --> ");
         tracing::info!(next.status = ?msg.servers_status, " --> ");
+        tracing::info!(next.resource_status = ?msg.server_resource_status, " --> ");
+
+        for (server_id, status) in &msg.server_resource_status {
+            let _g = debug_span!("server resource status", id = ?server_id).entered();
+            let did_transition = self
+                .server_resource_status
+                .get(server_id)
+                .is_some_and(|x| x != status && !matches!(status, ResourceStatus::Starting { .. }));
+            tracing::info!(did_transition);
+            let sender = self.sender.clone();
+            if did_transition {
+                let socket = msg.with_handlers.get(server_id).map(ToOwned::to_owned);
+                let evt = Transition::server(status.clone(), server_id.clone(), socket);
+                let trans = TransitionDTO::from(evt);
+                Arbiter::current().spawn(async move {
+                    let _ = sender
+                        .send(AnyEvent::External(ExternalEventsDTO::Transition(trans)))
+                        .await;
+                });
+            }
+        }
 
         self.servers_status = msg.servers_status;
         self.server_resource_status = msg.server_resource_status;
