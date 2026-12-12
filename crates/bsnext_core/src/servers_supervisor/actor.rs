@@ -1,32 +1,78 @@
-use crate::server::handler_stop::Stop;
-use actix::{Actor, Addr, ResponseFuture, Running};
+use actix::{Actor, Addr, AsyncContext, Recipient, Running};
 
 use crate::server::actor::ServerActor;
 
-use bsnext_input::server_config::ServerIdentity;
-use bsnext_input::Input;
-use std::collections::HashSet;
-use std::net::SocketAddr;
-
-use crate::runtime_ctx::RuntimeCtx;
-use crate::server::handler_listen::Listen;
-use crate::server::handler_patch::Patch;
+use crate::server::handler_client_config::ClientConfigChange;
+use crate::server::handler_routes_updated::RoutesUpdated;
 use crate::servers_supervisor::input_changed_handler::InputChangedResponse;
+use crate::servers_supervisor::resolve_servers::ResolveServers;
 use bsnext_dto::any_event::AnyEvent;
-use bsnext_dto::server_events::PatchError;
-use bsnext_dto::server_events::{
-    ChildCreated, ChildHandlerMinimal, ChildNotCreated, ChildNotPatched, ChildPatched, ChildResult,
-};
-use futures_util::future::join_all;
-use futures_util::FutureExt;
+use bsnext_dto::local_resource::{LocalResource, StartupPolicy};
+use bsnext_dto::server_events::{ChildHandlerMinimal, ChildResult};
+use bsnext_dto::service_status::ServiceStatus;
+use bsnext_dto::status_events::{list_hash, ServerStatusReader, ServerStatusWriter, StateValue};
+use bsnext_dto::status_events_dto::ResourceStatus;
+use bsnext_input::server_config::{ServerConfig, ServerIdentity};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::oneshot::Sender;
-use tracing::{span, Instrument, Level};
+use tracing::{debug, debug_span, span, Level};
 
 #[derive(Debug)]
 pub struct ServersSupervisor {
     pub(crate) handlers: std::collections::HashMap<ServerIdentity, ChildHandler>,
-    pub(crate) ex_sender: tokio::sync::mpsc::Sender<AnyEvent>,
+    #[allow(unused)]
+    pub(crate) sender: tokio::sync::mpsc::Sender<AnyEvent>,
+    pub(crate) state_reader: Recipient<ServerStatusReader>,
+    pub(crate) state_writer: Recipient<ServerStatusWriter>,
+    pub local_resources: LocalResources,
+    pub reconcile_count: usize,
     tx: Option<Sender<()>>,
+    pub(crate) status: ServiceStatus,
+}
+
+#[derive(Debug, Default)]
+pub struct LocalResources {
+    pub inner: HashMap<ServerIdentity, LocalResource>,
+}
+
+impl LocalResources {
+    pub fn as_resource_status(&self) -> HashMap<ServerIdentity, ResourceStatus> {
+        let mut resource_status = HashMap::new();
+        let now = Instant::now();
+        let now_wall = SystemTime::now();
+        for (server_id, local_resource) in &self.inner {
+            resource_status.insert(server_id.clone(), local_resource.to_status(now, now_wall));
+        }
+        resource_status
+    }
+    pub fn should_reconcile(&self) -> bool {
+        self.inner
+            .iter()
+            .any(|(_k, v)| matches!(v, LocalResource::Pending | LocalResource::Starting { .. }))
+    }
+    pub fn ready(&mut self, id: &ServerIdentity) {
+        self.inner
+            .entry(id.clone())
+            .and_modify(|prev| prev.mark_ready());
+    }
+    pub fn degrade(&mut self, id: &ServerIdentity) {
+        self.inner
+            .entry(id.clone())
+            .and_modify(|prev| prev.degrade());
+    }
+    pub fn next_reconcile_from(&self, now: Instant) -> Option<Duration> {
+        let durations = self
+            .inner
+            .iter()
+            .filter_map(|(_k, v)| match v {
+                LocalResource::Backoff { until, .. } => until.checked_duration_since(now),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        durations.into_iter().min()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +80,7 @@ pub struct ChildHandler {
     pub actor_address: Addr<ServerActor>,
     pub identity: ServerIdentity,
     pub socket_addr: SocketAddr,
+    pub resource_hash: u64,
 }
 
 impl ChildHandler {
@@ -41,152 +88,161 @@ impl ChildHandler {
         ChildHandlerMinimal {
             identity: self.identity.clone(),
             socket_addr: self.socket_addr,
+            resource_hash: self.resource_hash,
         }
     }
 }
 
 impl ServersSupervisor {
-    pub fn new(tx: Sender<()>, ex_sender: tokio::sync::mpsc::Sender<AnyEvent>) -> Self {
+    pub fn new(
+        tx: Sender<()>,
+        ex_sender: tokio::sync::mpsc::Sender<AnyEvent>,
+        state_reader: Recipient<ServerStatusReader>,
+        state_writer: Recipient<ServerStatusWriter>,
+    ) -> Self {
         Self {
             handlers: std::default::Default::default(),
-            ex_sender,
+            sender: ex_sender,
             tx: Some(tx),
+            status: ServiceStatus::default(),
+            state_reader,
+            state_writer,
+            local_resources: Default::default(),
+            reconcile_count: 0,
         }
     }
 
-    pub(crate) fn input_changed(
-        &mut self,
-        self_addr: Addr<ServersSupervisor>,
-        input: Input,
-    ) -> ResponseFuture<InputChangedResponse> {
-        let span = span!(Level::TRACE, "input_changed");
-        let _guard = span.enter();
-
-        let existing: HashSet<_> = self.handlers.values().map(|v| v.identity.clone()).collect();
-        let incoming: HashSet<_> = input.servers.iter().map(|s| s.identity.clone()).collect();
-
-        let startup = incoming.difference(&existing).collect::<HashSet<_>>();
-        let shutdown = existing.difference(&incoming).collect::<HashSet<_>>();
-        let patch = existing.intersection(&incoming).collect::<HashSet<_>>();
-
-        let shutdown_jobs = shutdown
-            .into_iter()
-            .filter_map(|identity| self.handlers.get(identity).map(ToOwned::to_owned))
-            .collect::<Vec<_>>();
-
-        let start_jobs = startup
+    #[tracing::instrument(skip(self))]
+    pub fn broadcast(&mut self) {
+        debug!("will broadcast current servers state");
+        let state_writer = self.state_writer.clone();
+        let with_handlers = self
+            .handlers
             .iter()
-            .filter_map(|s| {
-                input
-                    .servers
-                    .iter()
-                    .find(|x| x.identity == **s)
-                    .map(ToOwned::to_owned)
-            })
-            .collect::<Vec<_>>();
+            .map(|(id, handler)| (id.clone(), handler.socket_addr))
+            .collect::<HashMap<ServerIdentity, _>>();
+        state_writer.do_send(ServerStatusWriter {
+            servers_status: self.status,
+            server_resource_status: self.local_resources.as_resource_status(),
+            with_handlers,
+        });
+    }
 
-        let patch_jobs = patch
-            .iter()
-            .filter_map(|s| {
-                let child = self.handlers.get(s).map(ToOwned::to_owned);
-                let input = input
-                    .servers
-                    .iter()
-                    .find(|x| x.identity == **s)
-                    .map(ToOwned::to_owned);
-                match (child, input) {
-                    (Some(child), Some(config)) => Some((child, config)),
-                    _ => None,
+    pub fn update_handlers(&mut self, changed: InputChangedResponse) {
+        for (index, (maybe_addr, child_result)) in changed.changes.iter().enumerate() {
+            let id = tracing::field::display(child_result.identity());
+            let _g = debug_span!("processing results", index, id).entered();
+            match &child_result {
+                ChildResult::Stopped(id) => {
+                    debug!(server.id = ?id, "will insert 1 handler");
+                    self.handlers.remove(id);
                 }
-            })
+                ChildResult::Created(c) if maybe_addr.is_some() => {
+                    let child_handler = ChildHandler {
+                        actor_address: maybe_addr.clone().expect("guarded above"),
+                        identity: c.server_handler.identity.clone(),
+                        socket_addr: c.server_handler.socket_addr,
+                        resource_hash: c.server_handler.resource_hash,
+                    };
+                    debug!("will insert 1 handler");
+                    self.handlers
+                        .insert(child_handler.identity.clone(), child_handler.clone());
+                }
+                ChildResult::Created(_c) => {
+                    unreachable!("how can this be reached?")
+                }
+                ChildResult::Patched(patch) if maybe_addr.is_some() => {
+                    // todo: must mark new content_id...
+                    tracing::info!(
+                        server.id = ?patch.server_handler.identity,
+                        resource_hash = patch.server_handler.resource_hash,
+                        next_content_hash = patch.next_resource_hash,
+                        "next--"
+                    );
+                    if let Some(t) = self.handlers.get_mut(&patch.server_handler.identity) {
+                        debug!(
+                            child.hash.before = t.resource_hash,
+                            child.hash.after = patch.next_resource_hash,
+                            "overwriting content hash"
+                        );
+                        t.resource_hash = patch.next_resource_hash;
+                    }
+                    if let Some(child_actor) = maybe_addr {
+                        child_actor.do_send(ClientConfigChange {
+                            change_set: patch.client_config_change_set.clone(),
+                        });
+                        child_actor.do_send(RoutesUpdated {
+                            change_set: patch.route_change_set.clone(),
+                        })
+                    } else {
+                        tracing::error!("missing actor addr where it was needed")
+                    }
+                }
+                ChildResult::Patched(p) => {
+                    debug!("ChildResult::Patched {:?}", p);
+                }
+                ChildResult::PatchErr(e) => {
+                    debug!("ChildResult::PatchErr {:?}", e);
+                }
+                ChildResult::CreateErr(e) => {
+                    debug!("ChildResult::CreateErr {:?}", e);
+                }
+            }
+        }
+    }
+
+    pub fn reflect_desired_resource_state(&mut self, servers: &[ServerConfig]) {
+        for (index, server_config) in servers.iter().enumerate() {
+            let id = tracing::field::display(&server_config.identity);
+            let span = tracing::debug_span!("input server config", index, id);
+            let _g = span.enter();
+            let entry = self
+                .local_resources
+                .inner
+                .entry(server_config.identity.clone())
+                .or_default();
+
+            // drive this resource forward
+            *entry = entry.progress(Instant::now(), StartupPolicy::default());
+        }
+    }
+
+    pub fn reflect_observed_state(&mut self, ids: Vec<ServerIdentity>) {
+        // reflect observed state into local_resources
+        for (index, server_id) in ids.iter().enumerate() {
+            let id = tracing::field::display(&server_id);
+            let _g = debug_span!("checking observed state", index, id).entered();
+            if self.handlers.get(&server_id).is_some() {
+                self.local_resources.ready(server_id);
+            } else {
+                self.local_resources.degrade(server_id);
+            }
+        }
+
+        let observed_hashes = self
+            .handlers
+            .iter()
+            .map(|(_id, handler)| handler.resource_hash)
             .collect::<Vec<_>>();
 
-        Box::pin(
-            async move {
-                let shutdown_futs = shutdown_jobs.iter().map(|x| x.actor_address.send(Stop));
-                let shutdown_results = join_all(shutdown_futs).await;
-                let shutdown_child_results =
-                    shutdown_results
-                        .iter()
-                        .zip(shutdown_jobs)
-                        .map(|(r, h)| match r {
-                            Ok(_) => (None, ChildResult::Stopped(h.identity.clone())),
-                            Err(er) => unreachable!("{}", er),
-                        });
+        let list = list_hash(observed_hashes.as_slice());
+        let observed_local = StateValue::new(list);
+        // let is_good = act.status.is(&observed_local);
+        let should_reconcile = self.local_resources.should_reconcile();
+        self.status = self.status.progress(&observed_local, should_reconcile);
+    }
 
-                tracing::debug!("starting {:?} servers", start_jobs.len());
-                let fts = start_jobs.into_iter().map(|server_config| {
-                    let server = ServerActor::new_from_config(server_config.clone());
-                    let actor_addr = server.start();
-                    let actor_addr_c = actor_addr.clone();
-                    let c = server_config.clone();
-                    actor_addr
-                        .send(Listen {
-                            // todo: tie this to the input somehow?
-                            runtime_ctx: RuntimeCtx::default(),
-                            parent: self_addr.clone().recipient(),
-                            evt_receiver: self_addr.clone().recipient(),
-                        })
-                        .map(|r| (r, c, actor_addr_c))
-                });
-                let results = join_all(fts).await;
-                let start_child_results = results.into_iter().map(|(r, c, addr)| match r {
-                    Ok(Ok(socket_addr)) => {
-                        let evt = ChildResult::Created(ChildCreated {
-                            server_handler: ChildHandlerMinimal {
-                                identity: c.identity,
-                                socket_addr,
-                            },
-                        });
-                        (Some(addr), evt)
-                    }
-                    Ok(Err(err)) => {
-                        let evt = ChildResult::CreateErr(ChildNotCreated {
-                            server_error: err,
-                            identity: c.identity.clone(),
-                        });
-                        (None, evt)
-                    }
-                    Err(e) => unreachable!("{}", e),
-                });
-
-                let patch_futures = patch_jobs.into_iter().map(|(child, server_config)| {
-                    child
-                        .actor_address
-                        .send(Patch { server_config })
-                        .map(|r| (r, child))
-                });
-                let results = join_all(patch_futures).await;
-                let patch_child_results = results.into_iter().map(|(r, child_handler)| match r {
-                    Ok(Ok((route_change_set, client_config_change_set))) => {
-                        let evt = ChildResult::Patched(ChildPatched {
-                            server_handler: child_handler.minimal(),
-                            route_change_set,
-                            client_config_change_set,
-                        });
-                        (Some(child_handler.actor_address), evt)
-                    }
-                    Ok(Err(err)) => {
-                        let evt = ChildResult::PatchErr(ChildNotPatched {
-                            patch_error: PatchError::DidNotPatch {
-                                reason: err.to_string(),
-                            },
-                            identity: child_handler.identity.clone(),
-                        });
-                        (None, evt)
-                    }
-                    Err(_) => unreachable!("mailbox error on patch"),
-                });
-
-                let changes = shutdown_child_results
-                    .chain(start_child_results)
-                    .chain(patch_child_results)
-                    .collect::<Vec<_>>();
-
-                InputChangedResponse::from_changes(changes)
-            }
-            .instrument(span.clone()),
-        )
+    pub fn schedule_next(&self) -> Option<(Duration, ReconcileLater)> {
+        self.local_resources
+            .next_reconcile_from(Instant::now())
+            .map(|v| {
+                (
+                    v,
+                    ReconcileLater {
+                        prev: self.reconcile_count,
+                    },
+                )
+            })
     }
 }
 
@@ -237,5 +293,23 @@ impl actix::Handler<ChildStopped> for ServersSupervisor {
             "Handler<Stopped> remaining handlers: {}",
             self.handlers.len()
         )
+    }
+}
+
+#[derive(Debug, Hash, Clone, Copy, actix::Message)]
+#[rtype(result = "()")]
+pub struct ReconcileLater {
+    prev: usize,
+}
+
+impl actix::Handler<ReconcileLater> for ServersSupervisor {
+    type Result = ();
+
+    fn handle(&mut self, msg: ReconcileLater, ctx: &mut Self::Context) -> Self::Result {
+        if msg.prev != self.reconcile_count {
+            tracing::debug!(?msg.prev, ?self.reconcile_count, "bail");
+            return ();
+        }
+        ctx.notify(ResolveServers)
     }
 }
