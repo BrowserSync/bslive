@@ -449,9 +449,7 @@ impl actix::Handler<TryReconcile> for PathMonitors {
             .iter()
             .map(|x| x.clone())
             .collect::<Vec<_>>();
-        // for watchable in &watchables.watchables {
-        //     self.local_state.inner.entry(watchable.clone()).or_default();
-        // }
+
         self.reflect_desired_resource_state(&watchables.watchables);
         self.broadcast();
 

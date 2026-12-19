@@ -158,6 +158,7 @@ pub enum ResourceStatus {
     #[default]
     Pending,
     Starting {
+        attempt: usize,
         reason: String,
     },
     Backoff {

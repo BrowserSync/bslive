@@ -83,7 +83,8 @@ impl LocalResource {
     pub fn to_status(&self, now: Instant, now_wall: SystemTime) -> ResourceStatus {
         match self {
             LocalResource::Pending => ResourceStatus::Pending,
-            LocalResource::Starting { .. } => ResourceStatus::Starting {
+            LocalResource::Starting { attempt } => ResourceStatus::Starting {
+                attempt: *attempt,
                 reason: "n/a".to_string(),
             },
             LocalResource::Ready => ResourceStatus::Ready,

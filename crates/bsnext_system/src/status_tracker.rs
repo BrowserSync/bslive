@@ -142,9 +142,16 @@ impl Handler<MonitorStatusWriter> for StatusTracker {
         let _g = span.enter();
         tracing::info!("status writer for monitors");
         tracing::debug!(prev.status = ?self.monitor_status, " --> ");
-        tracing::debug!(prev.resource_status = ?self.monitor_resource_status, " --> ");
+        // tracing::debug!(prev.resource_status = ?self.monitor_resource_status, " --> ");
+        for (index, (id, resource)) in self.monitor_resource_status.iter().enumerate() {
+            let id = id.as_id();
+            tracing::debug!("prev: {index} {id} resource_status={resource:?}");
+        }
         tracing::debug!(next.status = ?msg.monitor_status, " --> ");
-        tracing::debug!(next.resource_status = ?msg.monitor_resource_status, " --> ");
+        for (index, (id, resource)) in msg.monitor_resource_status.iter().enumerate() {
+            let id = id.as_id();
+            tracing::debug!("next: {index} {id} resource_status={resource:?}");
+        }
         for (path_watchable, status) in &msg.monitor_resource_status {
             let span = debug_span!("monitor resource status", id = ?path_watchable);
             let _g = span.enter();
@@ -152,7 +159,6 @@ impl Handler<MonitorStatusWriter> for StatusTracker {
                 .monitor_resource_status
                 .get(path_watchable)
                 .is_some_and(|x| x != status);
-            tracing::info!(did_transition);
             let sender = self.sender.clone();
             if did_transition {
                 let evt = Transition::path_monitor(status.clone(), path_watchable.clone());
