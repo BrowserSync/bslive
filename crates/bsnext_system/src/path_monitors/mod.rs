@@ -23,6 +23,12 @@ struct LocalResources {
 }
 
 impl LocalResources {
+    pub(crate) fn remove(&mut self, p0: &PathWatchable) {
+        self.inner.remove(p0);
+    }
+}
+
+impl LocalResources {
     pub fn as_resource_status(&self) -> HashMap<PathWatchable, ResourceStatus> {
         let mut resource_status = HashMap::new();
         let now = Instant::now();
@@ -87,6 +93,24 @@ impl PathMonitors {
         }
     }
     pub fn reflect_desired_resource_state(&mut self, path_watchables: &[PathWatchable]) {
+        let incoming = path_watchables
+            .iter()
+            .map(ToOwned::to_owned)
+            .collect::<HashSet<_>>();
+        let current = self
+            .local_resources
+            .inner
+            .iter()
+            .map(|(k, v)| k)
+            .map(ToOwned::to_owned)
+            .collect::<HashSet<_>>();
+
+        let to_remove = current.difference(&incoming).collect::<Vec<_>>();
+        for (id) in to_remove {
+            tracing::debug!("removed {id}");
+            self.local_resources.inner.remove(id);
+        }
+
         for (index, path_watchable) in path_watchables.iter().enumerate() {
             let id = tracing::field::display(&path_watchable);
             let _g = debug_span!("path_watchable", index, id).entered();
@@ -375,6 +399,7 @@ impl actix::Handler<ResolveMonitors> for PathMonitors {
 
     fn handle(&mut self, _msg: ResolveMonitors, ctx: &mut Self::Context) -> Self::Result {
         let _cwd = self.cwd.clone();
+        tracing::info!("ResolveMonitors-> {}", self.reconcile_count);
         let monitors_addr = ctx.address();
         let state_reader = self.state_reader.clone();
         let local_status = self.status;
@@ -418,6 +443,7 @@ impl actix::Handler<ResolveMonitors> for PathMonitors {
                         desired,
                         observed: actor.status.observed(),
                     };
+                    actor.reconcile_count += 1;
                     ctx.notify(TryReconcile { input, input_src });
                 }
             }
@@ -504,7 +530,7 @@ impl actix::Handler<TryRead> for PathMonitors {
                     act.broadcast();
 
                     if let Some((when, what)) = act.schedule_next() {
-                        debug!("would schedule another for: {when:?}");
+                        debug!("would schedule another for: {when:?}, count: {}", what.prev);
                         ctx.notify_later(what, when);
                     }
                     Ok(())
