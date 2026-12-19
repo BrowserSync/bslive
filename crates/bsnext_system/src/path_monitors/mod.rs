@@ -97,16 +97,17 @@ impl PathMonitors {
             .iter()
             .map(ToOwned::to_owned)
             .collect::<HashSet<_>>();
+
         let current = self
             .local_resources
             .inner
             .iter()
-            .map(|(k, v)| k)
+            .map(|(k, _v)| k)
             .map(ToOwned::to_owned)
             .collect::<HashSet<_>>();
 
         let to_remove = current.difference(&incoming).collect::<Vec<_>>();
-        for (id) in to_remove {
+        for id in to_remove {
             tracing::debug!("removed {id}");
             self.local_resources.inner.remove(id);
         }
