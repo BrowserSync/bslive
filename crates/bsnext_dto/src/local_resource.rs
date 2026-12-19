@@ -217,7 +217,7 @@ fn degrade(current: &LocalResource, policy: StartupPolicy) -> LocalResource {
             }
         }
         LocalResource::Ready => {
-            unreachable!("what/how can this happen? - how can a server not have a handler now, but be marked ready?")
+            unreachable!("what/how can this happen? - how can a local resource not have a handler now, but be marked ready?")
         }
         LocalResource::Failed { .. } => {
             todo!("can it happen?")

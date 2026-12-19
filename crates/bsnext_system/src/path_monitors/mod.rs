@@ -1,8 +1,8 @@
 use actix::{Actor, Addr, AsyncContext, Recipient, ResponseActFuture, ResponseFuture, WrapFuture};
 use actix::{ActorFutureExt, Running};
-use bsnext_dto::local_resource::LocalResource;
+use bsnext_dto::local_resource::{LocalResource, StartupPolicy};
 use bsnext_dto::service_status::ServiceStatus;
-use bsnext_dto::status_events::{list_hash, MonitorStatusReader, MonitorStatusWriter, StateValue};
+use bsnext_dto::status_events::{MonitorStatusReader, MonitorStatusWriter};
 use bsnext_dto::status_events_dto::ResourceStatus;
 use bsnext_fs::FsEventContext;
 use bsnext_input::input_src::InputSrc;
@@ -10,10 +10,11 @@ use bsnext_input::watchables::path_watchable::PathWatchable;
 use bsnext_input::watchables::PathWatchables;
 use bsnext_input::Input;
 use bsnext_path_monitor::path_monitor::{ConnectedWatchers, PathMonitor, StopPathMonitor};
-use bsnext_path_monitor::watch_paths_msg::WatchPaths;
 use bsnext_path_monitor::PathMonitorChangeset;
-use std::collections::{BTreeSet, HashMap};
+use futures_util::future::join_all;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 use tracing::{debug, debug_span};
 
 #[derive(Debug, Default)]
@@ -22,19 +23,35 @@ struct LocalResources {
 }
 
 impl LocalResources {
-    pub(crate) fn as_resource_status(&self) -> HashMap<PathWatchable, ResourceStatus> {
-        let resource_status = HashMap::new();
-        // for (path_watchable, local_resource) in &self.inner {
-        //     // resource_status.insert(path_watchable.clone(), ResourceStatus::from(local_resource));
-        //     todo!("conversion")
-        // }
+    pub fn as_resource_status(&self) -> HashMap<PathWatchable, ResourceStatus> {
+        let mut resource_status = HashMap::new();
+        let now = Instant::now();
+        let now_wall = SystemTime::now();
+        for (server_id, local_resource) in &self.inner {
+            resource_status.insert(server_id.clone(), local_resource.to_status(now, now_wall));
+        }
         resource_status
     }
-    pub(crate) fn should_reconcile(&self) -> bool {
-        todo!("decide!")
-        // self.inner
-        //     .iter()
-        //     .any(|(k, v)| matches!(v, LocalResource::Pending | LocalResource::Waiting { .. }))
+    pub fn ready(&mut self, id: &PathWatchable) {
+        self.inner
+            .entry(id.clone())
+            .and_modify(|prev| prev.mark_ready());
+    }
+    pub fn degrade(&mut self, id: &PathWatchable) {
+        self.inner
+            .entry(id.clone())
+            .and_modify(|prev| prev.degrade());
+    }
+    pub fn next_reconcile_from(&self, now: Instant) -> Option<Duration> {
+        let durations = self
+            .inner
+            .iter()
+            .filter_map(|(_k, v)| match v {
+                LocalResource::Backoff { until, .. } => until.checked_duration_since(now),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        durations.into_iter().min()
     }
 }
 
@@ -42,7 +59,7 @@ impl LocalResources {
 pub struct PathMonitors {
     cwd: PathBuf,
     path_monitor_addresses: HashMap<PathWatchable, Addr<PathMonitor>>,
-    local_state: LocalResources,
+    local_resources: LocalResources,
     state_reader: Recipient<MonitorStatusReader>,
     state_writer: Recipient<MonitorStatusWriter>,
     status: ServiceStatus,
@@ -60,7 +77,7 @@ impl PathMonitors {
         Self {
             cwd,
             path_monitor_addresses: Default::default(),
-            local_state: Default::default(),
+            local_resources: Default::default(),
             state_writer,
             state_reader,
             status_hashes: vec![],
@@ -68,6 +85,92 @@ impl PathMonitors {
             recipient: None,
             reconcile_count: 0,
         }
+    }
+    pub fn reflect_desired_resource_state(&mut self, path_watchables: &[PathWatchable]) {
+        for (index, path_watchable) in path_watchables.iter().enumerate() {
+            let id = tracing::field::display(&path_watchable);
+            let _g = debug_span!("path_watchable", index, id).entered();
+            let entry = self
+                .local_resources
+                .inner
+                .entry(path_watchable.clone())
+                .or_default();
+
+            // drive this resource forward
+            *entry = entry.progress(Instant::now(), StartupPolicy::default());
+        }
+    }
+    #[tracing::instrument(skip(self))]
+    pub fn broadcast(&mut self) {
+        self.state_writer.do_send(MonitorStatusWriter {
+            monitor_status: self.status,
+            monitor_resource_status: self.local_resources.as_resource_status(),
+        });
+    }
+
+    pub fn record_side_effects(&mut self, changed: RequestMonitorResponse) {
+        for (index, change) in changed.changes.into_iter().enumerate() {
+            let watchable = change.path_watchable();
+            let id = tracing::field::display(&watchable);
+            let _g = debug_span!("path_monitor results", index, id).entered();
+            match change {
+                MonitorChildResult::Created(MonitorCreated { watchable, addr }) => {
+                    debug!("inserted");
+                    self.path_monitor_addresses.insert(watchable, addr);
+                }
+                MonitorChildResult::Stopped(path_watchable) => {
+                    debug!("removed");
+                    self.path_monitor_addresses.remove(&path_watchable);
+                }
+            }
+        }
+    }
+
+    pub fn reflect_observed_state(
+        &mut self,
+        ids: &[PathWatchable],
+        good_items: HashSet<PathWatchable>,
+    ) {
+        for (index, path_watchable) in ids.iter().enumerate() {
+            let id = tracing::field::display(&path_watchable);
+            let _g = debug_span!("checking observed state", index, id).entered();
+            if good_items.contains(path_watchable) {
+                self.local_resources.ready(path_watchable);
+            } else {
+                self.local_resources.degrade(path_watchable);
+            }
+        }
+    }
+
+    pub fn schedule_next(&self) -> Option<(Duration, ReconcileLater)> {
+        self.local_resources
+            .next_reconcile_from(Instant::now())
+            .map(|v| {
+                (
+                    v,
+                    ReconcileLater {
+                        prev: self.reconcile_count,
+                    },
+                )
+            })
+    }
+}
+
+#[derive(Debug, Hash, Clone, Copy, actix::Message)]
+#[rtype(result = "()")]
+pub struct ReconcileLater {
+    prev: usize,
+}
+
+impl actix::Handler<ReconcileLater> for PathMonitors {
+    type Result = ();
+
+    fn handle(&mut self, msg: ReconcileLater, ctx: &mut Self::Context) -> Self::Result {
+        if msg.prev != self.reconcile_count {
+            tracing::debug!(?msg.prev, ?self.reconcile_count, "bail");
+            return ();
+        }
+        ctx.notify(ResolveMonitors)
     }
 }
 
@@ -85,24 +188,21 @@ impl actix::Actor for PathMonitors {
 
     fn stopped(&mut self, _ctx: &mut Self::Context) {
         tracing::trace!(actor.name = "PathMonitors", actor.lifecyle = "stopped");
-        self.local_state.inner.clear();
+        self.local_resources.inner.clear();
     }
 }
 
 #[derive(actix::Message)]
-#[rtype(result = "()")]
-pub struct DropMonitor(pub PathWatchable);
-
-#[derive(actix::Message)]
-#[rtype(result = "()")]
-pub struct InsertMonitor(pub PathWatchable, pub Addr<PathMonitor>, pub Vec<PathBuf>);
-
-#[derive(actix::Message)]
-#[rtype(result = "()")]
+#[rtype(result = "RequestMonitorResponse")]
 pub struct RequestMonitor {
     inner: PathWatchables,
     recipient: Recipient<PathMonitorChangeset>,
     cwd: PathBuf,
+}
+
+#[derive(Debug)]
+pub struct RequestMonitorResponse {
+    pub changes: Vec<MonitorChildResult>,
 }
 
 impl RequestMonitor {
@@ -119,8 +219,29 @@ impl RequestMonitor {
     }
 }
 
+#[derive(Debug)]
+pub struct MonitorCreated {
+    watchable: PathWatchable,
+    addr: Addr<PathMonitor>,
+}
+
+#[derive(Debug)]
+pub enum MonitorChildResult {
+    Created(MonitorCreated),
+    Stopped(PathWatchable),
+}
+
+impl MonitorChildResult {
+    pub fn path_watchable(&self) -> PathWatchable {
+        match self {
+            MonitorChildResult::Created(MonitorCreated { watchable, .. }) => watchable.clone(),
+            MonitorChildResult::Stopped(path_monitor) => path_monitor.clone(),
+        }
+    }
+}
+
 impl actix::Handler<RequestMonitor> for PathMonitors {
-    type Result = ResponseFuture<()>;
+    type Result = ResponseFuture<RequestMonitorResponse>;
 
     #[tracing::instrument(skip_all, name = "RequestMonitor->Monitor")]
     fn handle(
@@ -130,7 +251,7 @@ impl actix::Handler<RequestMonitor> for PathMonitors {
             recipient,
             cwd,
         }: RequestMonitor,
-        ctx: &mut Self::Context,
+        _ctx: &mut Self::Context,
     ) -> Self::Result {
         debug!("{}", file!());
 
@@ -139,7 +260,7 @@ impl actix::Handler<RequestMonitor> for PathMonitors {
 
         let in_both = incoming.intersection(&existing).collect::<Vec<_>>();
         let to_skip = self
-            .local_state
+            .local_resources
             .inner
             .iter()
             .filter_map(|(path_watchable, local_resource)| match local_resource {
@@ -158,11 +279,13 @@ impl actix::Handler<RequestMonitor> for PathMonitors {
         debug!("{} monitors to add", to_add.len());
         debug!("{} monitors to skip", to_skip.len());
 
+        let mut changes: Vec<MonitorChildResult> = vec![];
+
         for any_watchable in to_remove {
             if let Some(path_monitor_addr) = self.path_monitor_addresses.get(any_watchable) {
                 path_monitor_addr.do_send(StopPathMonitor);
-                ctx.notify(DropMonitor((*any_watchable).clone()))
             }
+            changes.push(MonitorChildResult::Stopped((*any_watchable).clone()))
         }
 
         for (index, path_watchable) in to_add.into_iter().enumerate() {
@@ -204,47 +327,18 @@ impl actix::Handler<RequestMonitor> for PathMonitors {
                 cwd.clone(),
                 fs_ctx,
                 spec.clone(),
+                paths,
             );
 
             let path_monitor_addr = path_monitor.start();
-            ctx.notify(InsertMonitor(
-                (**path_watchable).clone(),
-                path_monitor_addr,
-                paths,
-            ))
+
+            changes.push(MonitorChildResult::Created(MonitorCreated {
+                watchable: (**path_watchable).clone(),
+                addr: path_monitor_addr,
+            }))
         }
 
-        Box::pin(async move {})
-    }
-}
-
-impl actix::Handler<DropMonitor> for PathMonitors {
-    type Result = ();
-
-    fn handle(&mut self, msg: DropMonitor, _ctx: &mut Self::Context) -> Self::Result {
-        tracing::trace!(watchable=?msg.0, "DropMonitor");
-        self.path_monitor_addresses.remove(&msg.0);
-        tracing::trace!(
-            "dropped, Monitor count {}",
-            self.path_monitor_addresses.len()
-        );
-    }
-}
-
-impl actix::Handler<InsertMonitor> for PathMonitors {
-    type Result = ();
-
-    fn handle(
-        &mut self,
-        InsertMonitor(watchable, addr, paths): InsertMonitor,
-        _ctx: &mut Self::Context,
-    ) -> Self::Result {
-        let span = debug_span!("InsertMonitor");
-        let _guard = span.enter();
-        debug!("{}", watchable);
-        self.path_monitor_addresses.insert(watchable, addr.clone());
-        debug!("+ Monitor count {}", self.path_monitor_addresses.len());
-        addr.do_send(WatchPaths { paths });
+        Box::pin(async move { RequestMonitorResponse { changes } })
     }
 }
 
@@ -312,20 +406,19 @@ impl actix::Handler<ResolveMonitors> for PathMonitors {
             Ok(Some((expected_id, input, input_srcs)))
         };
 
-        Box::pin(future.into_actor(self).map(|res: anyhow::Result<_>, actor, _ctx| {
+        Box::pin(future.into_actor(self).map(|res: anyhow::Result<_>, actor, ctx| {
             let res = res?;
             match res {
                 None => {
                     tracing::debug!("--- we decided there's nothing to do because local and remote states match")
                 }
-                Some((desired, _input, _input_src)) => {
+                Some((desired, input, input_src)) => {
                     tracing::debug!("+++ There's something to reconcile...");
                     actor.status = ServiceStatus::Reconciling {
                         desired,
                         observed: actor.status.observed(),
                     };
-                    // todo!("trigger reconcilisation")
-                    // ctx.notify(TryReconcile { input, input_src });
+                    ctx.notify(TryReconcile { input, input_src });
                 }
             }
             Ok::<_, anyhow::Error>(())
@@ -349,18 +442,26 @@ impl actix::Handler<TryReconcile> for PathMonitors {
         let Some(recipient) = self.recipient.clone() else {
             todo!("How can this happen?");
         };
+
         let watchables = PathWatchables::new(&input, &input_src, self.cwd.as_ref());
-        for watchable in &watchables.watchables {
-            self.local_state.inner.entry(watchable.clone()).or_default();
-        }
-        self.state_writer.do_send(MonitorStatusWriter {
-            monitor_status: self.status,
-            monitor_resource_status: self.local_state.as_resource_status(),
-        });
+        let ids = watchables
+            .watchables
+            .iter()
+            .map(|x| x.clone())
+            .collect::<Vec<_>>();
+        // for watchable in &watchables.watchables {
+        //     self.local_state.inner.entry(watchable.clone()).or_default();
+        // }
+        self.reflect_desired_resource_state(&watchables.watchables);
+        self.broadcast();
+
         let request = RequestMonitor::new(watchables, recipient, &self.cwd);
         let f = ctx.address().send(request);
-        Box::pin(f.into_actor(self).map(|_result, _actor, ctx| {
-            ctx.notify(TryRead);
+
+        Box::pin(f.into_actor(self).map(move |res, act, ctx| {
+            let res = res?;
+            act.record_side_effects(res);
+            ctx.notify(TryRead { ids });
             Ok(())
         }))
     }
@@ -368,150 +469,49 @@ impl actix::Handler<TryReconcile> for PathMonitors {
 
 #[derive(actix::Message)]
 #[rtype(result = "Result<(), anyhow::Error>")]
-struct TryRead;
+struct TryRead {
+    ids: Vec<PathWatchable>,
+}
 
 impl actix::Handler<TryRead> for PathMonitors {
     type Result = ResponseActFuture<Self, Result<(), anyhow::Error>>;
 
-    fn handle(&mut self, _msg: TryRead, _ctx: &mut Self::Context) -> Self::Result {
-        let jobs = self
+    fn handle(&mut self, msg: TryRead, _ctx: &mut Self::Context) -> Self::Result {
+        let lookups = self
             .path_monitor_addresses
-            .clone()
             .iter()
-            .map(|(path_watchable, address)| {
-                (
-                    path_watchable.clone(),
-                    (
-                        address.clone(),
-                        self.local_state
-                            .inner
-                            .get(path_watchable)
-                            .map(ToOwned::to_owned)
-                            .expect("If we get here there's a buug"),
-                    ),
-                )
+            .map(move |(path_watchable, addr)| {
+                addr.send(ConnectedWatchers {
+                    id: path_watchable.clone(),
+                })
             })
-            .collect::<HashMap<PathWatchable, (Addr<PathMonitor>, LocalResource)>>();
-        let jobs_len = jobs.len();
-        let state_writer = self.state_writer.clone();
-
-        #[derive(Debug)]
-        enum LocalResult {
-            Ready {
-                observed_status: StateValue,
-                local_states: HashMap<PathWatchable, LocalResource>,
-            },
-            NotReady {
-                observed_status: StateValue,
-                local_states: HashMap<PathWatchable, LocalResource>,
-            },
-        }
-
-        let future = async move {
-            tracing::debug!(
-                "will ask {} addresses for their ConnectedWatchers",
-                jobs_len
-            );
-            let mut hashes = vec![];
-            let mut local_states: HashMap<PathWatchable, LocalResource> = HashMap::new();
-            for (path_watchable, (addr, _local_resource)) in jobs {
-                let hash = path_watchable.as_id();
-                let connected_result = addr.send(ConnectedWatchers).await?;
-                let is_good = connected_result.observed_len == connected_result.desired_len;
-                if is_good {
-                    hashes.push(hash);
-                    local_states.insert(path_watchable, LocalResource::Ready);
-                } else {
-                    todo!("h...")
-                }
-            }
-            let list = list_hash(&hashes);
-            let state_value = StateValue::new(list);
-            let result = if hashes.len() == jobs_len {
-                LocalResult::Ready {
-                    observed_status: state_value,
-                    local_states,
-                }
-            } else {
-                LocalResult::NotReady {
-                    observed_status: state_value,
-                    local_states,
-                }
-            };
-            Ok::<_, anyhow::Error>(result)
+            .collect::<Vec<_>>();
+        let f = async move {
+            let res = join_all(lookups).await;
+            Ok(res)
         };
+        Box::pin(
+            f.into_actor(self)
+                .map(move |res: anyhow::Result<_>, act, ctx| {
+                    let res = res?;
+                    let good_items = res
+                        .into_iter()
+                        .filter_map(|item| match item {
+                            Ok(con) if con.observed_len == con.desired_len => Some(con.id),
+                            _ => None,
+                        })
+                        .collect::<HashSet<_>>();
 
-        Box::pin(future.into_actor(self).map(move |res, act, _ctx| {
-            let Ok(res) = res else {
-                tracing::error!("Failed to get ConnectedWatchers: {:?}", res.unwrap_err());
-                return Ok(());
-            };
+                    act.reflect_observed_state(&msg.ids, good_items);
+                    act.broadcast();
 
-            match res {
-                LocalResult::Ready {
-                    observed_status: observed_local,
-                    local_states,
-                } => {
-                    act.local_state = LocalResources {
-                        inner: local_states,
-                    };
-                    let should_reconcile = act.local_state.should_reconcile();
-                    act.status = act.status.progress(&observed_local, should_reconcile);
-                }
-                LocalResult::NotReady {
-                    observed_status: observed_local,
-                    local_states,
-                } => {
-                    tracing::debug!("local result was not ready, setting to reconciling...");
-                    act.local_state = LocalResources {
-                        inner: local_states,
-                    };
-                    let observed_prev = act.status.observed();
-                    act.status = ServiceStatus::Reconciling {
-                        desired: observed_local,
-                        observed: observed_prev,
-                    };
-                }
-            }
-
-            state_writer.do_send(MonitorStatusWriter {
-                monitor_status: act.status,
-                monitor_resource_status: act.local_state.as_resource_status(),
-            });
-
-            // todo!("must choose how/when to reconcile again, based on child resource status");
-            // match reconcile_after(&act.status) {
-            //     NextReconcile::None => {}
-            //     NextReconcile::Duration { duration } => {
-            //         ctx.notify_later(
-            //             ReconcileLater {
-            //                 prev: act.reconcile_count,
-            //             },
-            //             duration,
-            //         );
-            //     }
-            // }
-
-            Ok(())
-        }))
-    }
-}
-
-#[derive(Debug, Hash, Clone, Copy, actix::Message)]
-#[rtype(result = "()")]
-struct ReconcileLater {
-    prev: usize,
-}
-
-impl actix::Handler<ReconcileLater> for PathMonitors {
-    type Result = ();
-
-    fn handle(&mut self, msg: ReconcileLater, ctx: &mut Self::Context) -> Self::Result {
-        if msg.prev != self.reconcile_count {
-            tracing::debug!(?msg.prev, ?self.reconcile_count, "bail");
-            return ();
-        }
-        ctx.notify(ResolveMonitors::new())
+                    if let Some((when, what)) = act.schedule_next() {
+                        debug!("would schedule another for: {when:?}");
+                        ctx.notify_later(what, when);
+                    }
+                    Ok(())
+                }),
+        )
     }
 }
 
@@ -533,7 +533,11 @@ impl actix::Handler<TryEvict> for PathMonitors {
             );
             let mut removals = vec![];
             for (path_watchable, addr) in addrs {
-                let re = addr.send(ConnectedWatchers).await?;
+                let re = addr
+                    .send(ConnectedWatchers {
+                        id: path_watchable.clone(),
+                    })
+                    .await?;
                 if re.observed_len != re.desired_len {
                     removals.push(path_watchable);
                 }

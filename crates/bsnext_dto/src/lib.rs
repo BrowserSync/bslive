@@ -1,3 +1,5 @@
+extern crate core;
+
 use actix::MessageResponse;
 use bsnext_input::server_config::ServerIdentity;
 use bsnext_input::InputError;

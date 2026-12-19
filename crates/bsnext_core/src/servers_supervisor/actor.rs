@@ -128,7 +128,7 @@ impl ServersSupervisor {
         });
     }
 
-    pub fn update_handlers(&mut self, changed: InputChangedResponse) {
+    pub fn record_side_effects(&mut self, changed: InputChangedResponse) {
         for (index, (maybe_addr, child_result)) in changed.changes.iter().enumerate() {
             let id = tracing::field::display(child_result.identity());
             let _g = debug_span!("processing results", index, id).entered();
@@ -194,8 +194,7 @@ impl ServersSupervisor {
     pub fn reflect_desired_resource_state(&mut self, servers: &[ServerConfig]) {
         for (index, server_config) in servers.iter().enumerate() {
             let id = tracing::field::display(&server_config.identity);
-            let span = tracing::debug_span!("input server config", index, id);
-            let _g = span.enter();
+            let _g = debug_span!("input server config", index, id).entered();
             let entry = self
                 .local_resources
                 .inner

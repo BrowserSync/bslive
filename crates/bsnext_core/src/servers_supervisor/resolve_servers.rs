@@ -28,21 +28,12 @@ impl actix::Handler<ResolveServers> for ServersSupervisor {
 
     #[tracing::instrument(skip_all, name = "Handler->ResolveServers->ServersSupervisor")]
     fn handle(&mut self, _msg: ResolveServers, _ctx: &mut Self::Context) -> Self::Result {
-        let local_status = self.status;
         let state_reader = self.state_reader.clone();
 
         let f = async move {
             tracing::info!("will ask for server input...");
 
             let (sys_server_status, input) = state_reader.send(ServerStatusReader).await?;
-            if let (ServiceStatus::Ready { .. }, ServiceStatus::Ready { .. }) =
-                (sys_server_status, local_status)
-            {
-                tracing::info!("doing nothing, sys + local state match");
-                tracing::info!(?sys_server_status);
-                tracing::info!(?local_status);
-                return Ok(None);
-            }
 
             let expected_id = match sys_server_status {
                 ServiceStatus::Idle => todo!("how can we get here?"),
@@ -97,12 +88,12 @@ impl actix::Handler<TryReconcile> for ServersSupervisor {
         self.reflect_desired_resource_state(&msg.input.servers);
         self.broadcast();
 
-        let f = ctx.address().send(InputChanged { input: msg.input });
-        Box::pin(f.into_actor(self).map(move |res, act, ctx| {
+        let side_effects = ctx.address().send(InputChanged { input: msg.input });
+        Box::pin(side_effects.into_actor(self).map(move |res, act, ctx| {
             let res = res?;
 
             // write internal state
-            act.update_handlers(res);
+            act.record_side_effects(res);
             act.reflect_observed_state(ids);
             act.broadcast();
 

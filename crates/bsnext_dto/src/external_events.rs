@@ -9,6 +9,7 @@ use crate::{
 use bsnext_output::{OutputGlobalPrefix, OutputWriterTrait};
 use bsnext_task::task_report::TaskReport;
 use bsnext_task::NodePath;
+use chrono::{DateTime, Local, Utc};
 use console::style;
 use std::collections::HashMap;
 use std::io::Write;
@@ -221,10 +222,10 @@ fn print_transition<W: Write>(w: &mut W, trans: &TransitionDTO) -> anyhow::Resul
             let debounce = &path_monitor_dto.debounce;
             match &path_monitor_dto.status {
                 ResourceStatus::Pending => todo!("can we be pending here?"),
-                ResourceStatus::Starting { reason } => {
-                    // todo: ("here we need to ensure input monitor is counted as a resource now");
-                    let prefix = style(format!("[waiting: {reason}]")).on_yellow();
-                    writeln!(w, "{prefix} {desc}")?;
+                ResourceStatus::Starting { .. } => {
+                    // starting is not interesting here since it's fast
+                    // let prefix = style(format!("[waiting: {reason}]")).on_yellow();
+                    // writeln!(w, "{prefix} {desc}")?;
                 }
                 ResourceStatus::Ready => {
                     writeln!(w, "[watching {debounce}] {desc}")?;
@@ -233,13 +234,27 @@ fn print_transition<W: Write>(w: &mut W, trans: &TransitionDTO) -> anyhow::Resul
                     let prefix = style(format!("[failed: {reason}]")).on_red();
                     writeln!(w, "{prefix} {desc}")?;
                 }
-                ResourceStatus::Backoff { .. } => {
-                    todo!("backing off");
+                ResourceStatus::Backoff {
+                    next_attempt_time,
+                    attempt,
+                    ..
+                } => {
+                    let next_secs = seconds_until(next_attempt_time, Local::now());
+                    let prefix =
+                        style(format!("[attempt {attempt} in about: {next_secs}s]")).on_yellow();
+                    writeln!(w, "{prefix} {desc}")?;
                 }
             }
         }
     }
     Ok(())
+}
+
+fn seconds_until(next: &DateTime<Utc>, local: DateTime<Local>) -> u64 {
+    let rounded = next.signed_duration_since(local);
+    let as_num = rounded.num_milliseconds();
+    let rounded = (as_num as f64 / 1000.0).round() * 1000.0;
+    (rounded / 1000.0) as u64
 }
 
 fn print_task_tree<W: Write>(w: &mut W, tree: &ArchyNode) -> anyhow::Result<()> {
