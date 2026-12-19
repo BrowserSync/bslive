@@ -3,11 +3,12 @@ use crate::playground::Playground;
 use crate::route::{MultiWatch, Route};
 use crate::{rand_word, PortError};
 use serde::{de, Deserializer};
+use std::fmt::{Display, Formatter};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::SocketAddr;
 use std::str::FromStr;
 
-#[derive(Debug, Default, Hash, Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Default, Hash, Clone, serde::Deserialize)]
 pub struct ServerConfig {
     #[serde(flatten)]
     pub identity: ServerIdentity,
@@ -51,9 +52,7 @@ impl ServerConfig {
     }
 }
 
-#[derive(
-    Debug, Ord, PartialOrd, PartialEq, Hash, Eq, Clone, serde::Deserialize, serde::Serialize,
-)]
+#[derive(Debug, Ord, PartialOrd, PartialEq, Hash, Eq, Clone, serde::Deserialize)]
 #[serde(untagged)]
 pub enum ServerIdentity {
     PortNamed {
@@ -75,6 +74,25 @@ pub enum ServerIdentity {
         #[serde(deserialize_with = "deserialize_port")]
         port: u16,
     },
+}
+
+impl Display for ServerIdentity {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let str = match self {
+            ServerIdentity::PortNamed { port, name } => {
+                format!("ServerIdentity::PortNamed({port}, {name})")
+            }
+            ServerIdentity::Port { port } => format!("ServerIdentity::Port({port})"),
+            ServerIdentity::Both { bind_address, name } => {
+                format!("ServerIdentity::Both({bind_address}, {name})")
+            }
+            ServerIdentity::Address { bind_address } => {
+                format!("ServerIdentity::Address({bind_address})")
+            }
+            ServerIdentity::Named { name } => format!("ServerIdentity::Named({name})"),
+        };
+        write!(f, "{}", str)
+    }
 }
 
 fn deserialize_port<'de, D>(deserializer: D) -> Result<u16, D::Error>
@@ -162,7 +180,7 @@ impl ServerIdentity {
 
 #[test]
 fn server_config_as_enum() {
-    #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+    #[derive(Debug, Clone, serde::Deserialize)]
     struct C {
         servers: Vec<ServerConfig>,
     }
@@ -189,7 +207,7 @@ servers:
 
 #[test]
 fn with_port() {
-    #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+    #[derive(Debug, Clone, serde::Deserialize)]
     struct C {
         servers: Vec<ServerConfig>,
     }

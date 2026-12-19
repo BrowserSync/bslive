@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 pub struct ChildHandlerMinimal {
     pub identity: ServerIdentity,
     pub socket_addr: SocketAddr,
+    pub resource_hash: u64,
 }
 
 #[derive(Debug, Clone, actix::Message)]
@@ -17,6 +18,7 @@ pub struct ChildCreated {
 #[rtype(result = "()")]
 pub struct ChildPatched {
     pub server_handler: ChildHandlerMinimal,
+    pub next_resource_hash: u64,
     pub route_change_set: bsnext_input::route_manifest::RouteChangeSet,
     pub client_config_change_set: bsnext_input::client_config::ClientConfigChangeSet,
 }
@@ -59,6 +61,16 @@ impl ChildResult {
             ChildResult::PatchErr(_) => None,
             ChildResult::Stopped(_) => None,
         }
+    }
+    pub fn identity(&self) -> ServerIdentity {
+        let id: &ServerIdentity = match &self {
+            ChildResult::Created(created) => &created.server_handler.identity,
+            ChildResult::CreateErr(err) => &err.identity,
+            ChildResult::Patched(patched) => &patched.server_handler.identity,
+            ChildResult::PatchErr(err) => &err.identity,
+            ChildResult::Stopped(server_identity) => server_identity,
+        };
+        id.to_owned()
     }
 }
 

@@ -20,3 +20,5 @@ typeshare = { workspace = true }
 anyhow = { workspace = true }
 miette = { workspace = true }
 tracing = { workspace = true }
+console = { version = "0.16.6" }
+chrono = { workspace = true }
